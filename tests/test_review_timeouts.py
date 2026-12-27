@@ -109,9 +109,9 @@ class ReviewFallbackBudgetTests(unittest.TestCase):
             result = self.run_review()
         self.assertEqual(result['status'], 'reviewed')
         self.assertEqual(result['model'], review.MODEL_PRIORITY[1])
-        self.assertEqual(allocations[0][2], 205)
-        self.assertEqual(allocations[1][2], 340)
-        self.assertGreaterEqual(allocations[1][2] - allocations[1][1], 100)
+        self.assertEqual(allocations[0][2], 165)
+        self.assertEqual(allocations[1][2], 220)
+        self.assertGreaterEqual(allocations[1][2] - allocations[1][1], 55)
         self.assertGreaterEqual(370 - self.clock.return_value, 30)
         self.mocks['post_review'].assert_called_once()
         self.assertEqual(self.mocks['post_review'].call_args.kwargs['deadline'], 370)
@@ -157,8 +157,8 @@ class ReviewFallbackBudgetTests(unittest.TestCase):
         self.assertEqual(result['status'], 'reviewed')
         self.assertEqual(result['model'], review.MODEL_PRIORITY[1])
         self.assertEqual(len(requests_sent), 2)
-        self.assertLessEqual(requests_sent[0].extensions['timeout']['read'], 105)
-        self.assertGreaterEqual(requests_sent[1].extensions['timeout']['read'], 100)
+        self.assertLessEqual(requests_sent[0].extensions['timeout']['read'], 65)
+        self.assertGreaterEqual(requests_sent[1].extensions['timeout']['read'], 50)
         self.mocks['post_review'].assert_called_once()
 
     def test_cooling_models_do_not_consume_the_primary_allocation(self):
@@ -171,8 +171,8 @@ class ReviewFallbackBudgetTests(unittest.TestCase):
             state.return_value.acquire.side_effect = [False, True, True]
             result = self.run_review()
         self.assertEqual(result['model'], review.MODEL_PRIORITY[2])
-        self.assertEqual(call.call_args_list[0].kwargs['deadline'], 205)
-        self.assertEqual(call.call_args_list[1].kwargs['deadline'], 340)
+        self.assertEqual(call.call_args_list[0].kwargs['deadline'], 155)
+        self.assertEqual(call.call_args_list[1].kwargs['deadline'], 145)
 
     def test_last_candidate_keeps_all_available_model_time(self):
         with patch.object(review, 'call_gemini_review', return_value=review.ReviewResult()) as call:
@@ -212,14 +212,51 @@ class ReviewFallbackBudgetTests(unittest.TestCase):
         self.progress.phase.side_effect = progress
         with patch.object(review, 'call_gemini_review', return_value=review.ReviewResult()) as call:
             self.run_review()
-        # Two progress requests took 20s; the primary gets (220 - 30) / 2.
-        self.assertEqual(call.call_args.kwargs['deadline'], 215)
+        # Two progress requests took 20s; primary is capped to its 65s short-budget tier.
+        self.assertEqual(call.call_args.kwargs['deadline'], 185)
 
     def test_external_deadline_is_never_reset_or_extended(self):
         with patch.object(review, 'call_gemini_review', return_value=review.ReviewResult()) as call:
             review.run_pr_review('owner/repo', 1, 'token', 'key', deadline=345)
-        self.assertEqual(call.call_args.kwargs['deadline'], 192.5)
+        self.assertEqual(call.call_args.kwargs['deadline'], 165)
         self.assertEqual(self.mocks['post_review'].call_args.kwargs['deadline'], 345)
+
+    def test_vercel_tiered_budget_reaches_fast_lite_fallback_after_four_timeouts(self):
+        seen = []
+
+        def generate(**kwargs):
+            seen.append((kwargs['model'], kwargs.get('fast_mode', False), kwargs['deadline'] - self.clock.return_value))
+            if kwargs['model'] != review.MODEL_PRIORITY[-1]:
+                self.clock.return_value = kwargs['deadline']
+                raise review.ModelUnavailable(kwargs['model'], 'timeout')
+            self.clock.return_value += 10
+            return review.ReviewResult(summary='Fast lite succeeded')
+
+        with patch.object(review, 'call_gemini_review', side_effect=generate):
+            result = self.run_review()
+        self.assertEqual(result['status'], 'reviewed')
+        self.assertEqual(result['model'], review.MODEL_PRIORITY[-1])
+        self.assertTrue(result.get('fast_mode'))
+        self.assertEqual([m for m, _, _ in seen], list(review.MODEL_PRIORITY))
+        self.assertTrue(seen[-1][1])
+        self.assertGreaterEqual(seen[-1][2], 30)
+        self.mocks['post_review'].assert_called_once()
+
+    def test_thinking_config_and_compact_diff_for_fast_fallback(self):
+        with patch.dict(os.environ, {'VERCEL': '1'}, clear=True):
+            self.assertEqual(review.review_thinking_config('gemini-4-hydrogen').thinking_budget, 1024)
+            self.assertEqual(review.review_thinking_config('gemini-3.5-flash-lite').thinking_budget, 0)
+            self.assertEqual(review.review_thinking_config('gemini-4-hydrogen', fast_mode=True).thinking_budget, 0)
+        with patch.dict(os.environ, {'REVIEW_THINKING_BUDGET': '512'}, clear=True):
+            self.assertEqual(review.review_thinking_config('gemini-4-hydrogen').thinking_budget, 512)
+            self.assertEqual(review.review_thinking_config('gemini-4-hydrogen', fast_mode=True).thinking_budget, 0)
+        big_diff = (
+            "=== File: package-lock.json ===\n" + ("x" * 2000) + "\n"
+            "=== File: src/app.py ===\n+def ok():\n+    return 1\n"
+        )
+        compacted = review.compact_diff_for_fast_fallback(big_diff, limit=120)
+        self.assertIn("src/app.py", compacted)
+        self.assertLessEqual(len(compacted), 120)
 
     def test_handler_includes_token_acquisition_in_original_deadline(self):
         job = app.github_app

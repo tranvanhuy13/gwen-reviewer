@@ -31,7 +31,12 @@ elseif ARGV[2] == 'release' then
 else
   local now = tonumber(redis.call('TIME')[1])
   local previous = tonumber(redis.call('HGET', KEYS[1], 'until') or '0')
-  redis.call('HSET', KEYS[1], 'until', math.max(previous, now + tonumber(ARGV[3])))
+  local base_seconds = tonumber(ARGV[3])
+  local streak = tonumber(redis.call('HGET', KEYS[1], 'streak') or '0') + 1
+  if ARGV[2] == 'timeout' and streak >= 2 and base_seconds < 300 then
+    base_seconds = 300
+  end
+  redis.call('HSET', KEYS[1], 'until', math.max(previous, now + base_seconds), 'streak', streak)
   redis.call('HDEL', KEYS[1], 'owner', 'lease')
   redis.call('EXPIRE', KEYS[1], 172800)
 end
@@ -89,7 +94,8 @@ class ModelState:
     def failure(self, model: str, reason: str):
         # Daily quota has no reliable reset timestamp in the current error parser.
         seconds = {'overloaded': 300, 'timeout': 120, 'daily_quota': 3600}.get(reason)
-        self.finish(model, 'failure' if seconds else 'release', seconds or 0)
+        action = reason if seconds else 'release'
+        self.finish(model, action, seconds or 0)
 
     def success(self, model: str):
         self.finish(model, 'success')

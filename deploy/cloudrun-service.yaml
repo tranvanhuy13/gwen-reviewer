@@ -1,0 +1,46 @@
+# Google Cloud Run service manifest for long-lived Gwen worker / webhook runtime.
+# Deploy with:
+#   gcloud run services replace deploy/cloudrun-service.yaml --region <REGION>
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: gwen-reviewer
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+        run.googleapis.com/cpu-throttling: "false"
+    spec:
+      # 30-minute request timeout removes Vercel's 300s hard cap so review jobs
+      # can use the full REVIEW_TOTAL_SECONDS budget (default 1260s).
+      timeoutSeconds: 1800
+      containerConcurrency: 4
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT_ID/gwen/gwen-reviewer:latest
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: GEMINI_MODEL
+              value: gemini-4-hydrogen
+            - name: REVIEW_TOTAL_SECONDS
+              value: "1260"
+            - name: GWEN_JOB_MAX_CONCURRENCY
+              value: "2"
+            # Configure secrets via Cloud Run Secret Manager bindings:
+            # GEMINI_API_KEY, GITHUB_APP_ID, GITHUB_WEBHOOK_SECRET,
+            # GITHUB_APP_PRIVATE_KEY, ALLOWED_USERS,
+            # UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN,
+            # QSTASH_TOKEN, QSTASH_WORKER_URL, QSTASH_FAILURE_CALLBACK_URL,
+            # QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 10
+            failureThreshold: 3

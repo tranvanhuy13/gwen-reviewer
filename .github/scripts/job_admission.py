@@ -70,12 +70,21 @@ class Decision:
 
 
 class JobAdmission:
-    def __init__(self, repo: str, number: int, task: str, comment_id: int | None, budget: int):
+    def __init__(
+        self,
+        repo: str,
+        number: int,
+        task: str,
+        comment_id: int | None,
+        budget: int,
+        *,
+        owner: str | None = None,
+    ):
         self.url = os.getenv('UPSTASH_REDIS_REST_URL', '').rstrip('/')
         self.token = os.getenv('UPSTASH_REDIS_REST_TOKEN', '')
         self.enabled = bool(self.url or self.token)
         self.comment_id = comment_id
-        self.owner = uuid.uuid4().hex
+        self.owner = owner or uuid.uuid4().hex
         # Include token acquisition, reactions, progress cleanup and REST calls.
         # This lease is not a hard execution timeout or automatic job recovery.
         self.lease_seconds = budget + 120
