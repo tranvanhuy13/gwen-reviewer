@@ -71,6 +71,15 @@ class SharedModelStateTests(unittest.TestCase):
                 until = int(self.redis.hget(self.first.prefix + self.model, 'until'))
                 self.assertAlmostEqual(until - now, seconds, delta=1)
 
+    def test_consecutive_timeouts_escalate_cooldown_to_five_minutes(self):
+        self.first.failure(self.model, 'timeout')
+        self.expire_cooldown()
+        self.assertTrue(self.first.acquire(self.model))
+        self.first.failure(self.model, 'timeout')
+        now = int(self.redis.time()[0])
+        until = int(self.redis.hget(self.first.prefix + self.model, 'until'))
+        self.assertAlmostEqual(until - now, 300, delta=1)
+
     def test_expired_lease_cannot_clear_newer_failure(self):
         self.first.failure(self.model, 'timeout')
         self.expire_cooldown()

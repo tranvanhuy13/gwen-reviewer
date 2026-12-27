@@ -129,7 +129,9 @@ Thông báo timeout, quá tải và chuyển model được cập nhật ngay tr
 
 Với lệnh review, ngân sách mỗi model mặc định bắt đầu từ 180 giây và tăng thêm 60 giây cho mỗi khối 5.000 token ước lượng sau khối đầu tiên, tối đa 600 giây, bao gồm retry. Đây là mức trần trước khi phân bổ thời gian cho fallback. Token được ước lượng bằng số ký tự của system prompt và prompt thực gửi chia 3; đây không phải token count chính xác của model. Timeout cục bộ hoặc HTTP 504 chuyển sang model tiếp theo ngay, không gọi lại cùng model. Chỉ HTTP 503 được retry một lần sau 2 giây nếu lượt model đó còn đủ thời gian; 503 đến sát deadline chuyển model thay vì làm hết ngân sách toàn job. HTTP 429 chưa rõ loại hoặc giới hạn phút không được coi là hết quota ngày; lỗi xác thực/quyền truy cập không kích hoạt fallback. Nếu mọi model thất bại, bot báo lý do tương ứng.
 
-Review giữ riêng 30 giây cuối để đăng kết quả/trạng thái và chỉ bắt đầu lượt model khi còn ít nhất 15 giây ngoài phần dự phòng này. Nếu còn model thấp hơn và đủ ít nhất 60 giây cho phần phân tích, lượt model thực sự đầu tiên được cấp tối đa một nửa thời gian còn lại sau khi trừ thêm 30 giây dự phòng chuyển model. Phần còn lại được giữ cho ít nhất một lượt fallback; các model bị cooldown bỏ qua không được tính là lượt đầu. Ví dụ còn nguyên ngân sách 270 giây: giữ 30 giây công bố, 30 giây chuyển model, cấp tối đa 105 giây cho model đầu. Thời gian chuẩn bị/lấy token và cập nhật tiến trình làm giảm ngân sách thực tế; ví dụ này không bảo đảm model sẽ trả lời kịp.
+Review giữ riêng 30 giây cuối để đăng kết quả/trạng thái và chỉ bắt đầu lượt model khi còn ít nhất 15 giây ngoài phần dự phòng này. Trên môi trường ngân sách ngắn như Vercel (270 giây, tức tối đa 240 giây phân tích), bot áp dụng **trần thời gian theo tầng** (`65s → 55s → 45s → 35s`) và luôn chừa phần dự phòng cho các model `flash-lite` ở cuối chuỗi để tránh hai model đầu tiêu hết toàn bộ thời gian. Khi model trước bị timeout hoặc thời gian phân tích còn dưới 60 giây, lượt fallback cuối bật **chế độ nhanh** (tắt thinking, bỏ artifact context nặng và rút gọn diff còn 35.000 ký tự ưu tiên file code) để luôn trả được review thay vì dừng trắng tay. Trên server dài hạn (như Cloud Run, ngân sách > 300 giây), lượt đầu vẫn chia đôi thời gian phân tích còn lại sau khi trừ 30 giây chuyển model.
+
+Bot cũng giới hạn `thinking_budget` theo từng tầng model (có thể ghi đè qua `REVIEW_THINKING_BUDGET`, mặc định `0` cho `flash-lite` và chế độ nhanh) nhằm giảm độ trễ và tránh lỗi `MAX_TOKENS`. Nếu model timeout liên tiếp từ 2 lần trở lên khi bật Redis cooldown, thời gian tạm nghỉ tự động tăng từ 2 phút lên 5 phút. Khi hết ngân sách, comment trạng thái liệt kê tóm tắt các lượt model đã thử.
 
 Fallback có thể dùng toàn bộ thời gian phân tích còn lại, vẫn chịu mức trần theo model. Lỗi trả về nhanh vẫn cho phép thử thêm model trong chuỗi; không cố chia thời gian cho toàn bộ danh sách. Khi không đủ thời gian cho hai lượt tối thiểu và phần chuyển model, bot dùng một lượt thay vì tạo hai timeout quá ngắn. Hết ngân sách của riêng một model được phân loại là timeout để xét fallback; hết ngân sách toàn review mới dừng job. Log ghi model, thứ tự lượt, ngân sách được cấp và thời gian tổng còn lại, không ghi prompt hoặc API key.
 
@@ -209,6 +211,20 @@ Cấu hình các biến môi trường cho Production/Preview:
 | `GITHUB_APP_ID` | ID của GitHub App đang sử dụng |
 | `GITHUB_WEBHOOK_SECRET` | Secret trùng cấu hình webhook GitHub App |
 | `GITHUB_APP_PRIVATE_KEY` | Toàn bộ nội dung khóa `.pem` của GitHub App |
+| `REVIEW_THINKING_BUDGET` | Tùy chọn: ghi đè `thinking_budget` cho model review (số nguyên >= 0; `flash-lite` và chế độ nhanh luôn dùng `0`) |
+| `QSTASH_TOKEN` | Tùy chọn: token Upstash QStash để đẩy job sang hàng đợi bền vững thay vì `BackgroundTasks` |
+| `QSTASH_WORKER_URL` | Tùy chọn: HTTPS URL của endpoint `/internal/worker` (ví dụ trên Google Cloud Run) |
+| `QSTASH_FAILURE_CALLBACK_URL` | Tùy chọn: HTTPS URL của endpoint `/internal/dlq` để báo lỗi khi hết lượt retry QStash |
+| `QSTASH_CURRENT_SIGNING_KEY` | Khóa xác thực chữ ký `Upstash-Signature` trên worker/DLQ |
+| `QSTASH_NEXT_SIGNING_KEY` | Khóa kế tiếp hỗ trợ xoay vòng khóa ký QStash |
+
+### 2b. Tách worker dài hạn (Cloud Run + Upstash QStash)
+
+Để gỡ bỏ hoàn toàn giới hạn 300 giây của Vercel Serverless và tránh mất job khi instance dừng đột ngột:
+
+1. Build và deploy container từ [github-app/Dockerfile](github-app/Dockerfile) lên **Google Cloud Run** (xem manifest mẫu [deploy/cloudrun-service.yaml](deploy/cloudrun-service.yaml) với `timeoutSeconds: 1800` để dùng trọn `REVIEW_TOTAL_SECONDS=1260`).
+2. Cấu hình `QSTASH_TOKEN`, `QSTASH_WORKER_URL=https://<cloudrun-url>/internal/worker`, `QSTASH_FAILURE_CALLBACK_URL=https://<cloudrun-url>/internal/dlq` trên webhook receiver (Vercel hoặc chính Cloud Run) và `QSTASH_CURRENT_SIGNING_KEY` / `QSTASH_NEXT_SIGNING_KEY` trên worker.
+3. Khi bật QStash, `POST /webhook` trả HTTP `202` (`"status": "enqueued"`) ngay sau khi đẩy job vào hàng đợi; QStash tự động retry nếu worker lỗi và gọi `/internal/dlq` để giải phóng lease + đăng thông báo lỗi trên PR nếu cạn lượt thử. Khi không cấu hình QStash, bot tiếp tục chạy bằng `BackgroundTasks` như cũ.
 
 Nhập secrets trực tiếp trên Vercel; không commit khóa hoặc `.env`. Redeploy sau khi đổi biến môi trường. Kiểm tra `GET /health` trả:
 
@@ -290,6 +306,8 @@ app.py                          Entrypoint Vercel
 vercel.json                     Cấu hình đóng gói và thời gian function
 github-app/app.py               Webhook, nhận lệnh Gwen, xác thực và gọi review
 .github/scripts/job_admission.py   Chống trùng, khóa PR/lệnh và giới hạn job qua Redis REST
+.github/scripts/job_queue.py       Hàng đợi bền vững Upstash QStash và xác thực chữ ký worker/DLQ
+deploy/cloudrun-service.yaml       Manifest mẫu triển khai worker dài hạn trên Google Cloud Run
 .github/scripts/review.py       Gemini, fallback, tạo review và suggestions
 .github/scripts/review_context.py   Context PR và Actions artifacts
 .github/scripts/review_progress.py  Comment tiến trình và cleanup

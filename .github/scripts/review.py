@@ -43,6 +43,15 @@ REVIEW_TOTAL_SECONDS = 1260
 REVIEW_MODEL_SECONDS = 180
 REVIEW_MIN_MODEL_SECONDS = 15
 REVIEW_FALLBACK_SETUP_SECONDS = 30
+REVIEW_SHORT_BUDGET_THRESHOLD_SECONDS = 300
+REVIEW_FAST_FALLBACK_RESERVE_SECONDS = 45
+REVIEW_SHORT_BUDGET_TIER_SECONDS: dict[str, int] = {
+    "gemini-4-hydrogen": 65,
+    "gemini-3.8-flash": 55,
+    "gemini-3.6-flash": 45,
+    "gemini-3.5-flash-lite": 35,
+}
+FAST_FALLBACK_DIFF_CHARS = 35_000
 MODEL_ATTEMPTS = 2
 MODEL_TIMEOUT_MS = 15_000
 
@@ -102,18 +111,90 @@ def request_timeout(deadline: float | None, maximum: float) -> float:
     return min(maximum, remaining)
 
 
-def review_attempt_deadline(deadline: float, reserve_fallback: bool = False) -> float:
-    """Keep publication time and, when feasible, one comparable fallback slot."""
+def review_attempt_deadline(
+    deadline: float,
+    reserve_fallback: bool = False,
+    *,
+    remaining_models: int = 1,
+    model: str | None = None,
+) -> float:
+    """Keep publication time and reserve room so fast fallback models remain reachable."""
     now = time.monotonic()
     cutoff = deadline - REVIEW_RESULT_RESERVE_SECONDS
     remaining = cutoff - now
     if remaining < REVIEW_MIN_MODEL_SECONDS:
         raise ReviewBudgetExceeded()
+    if remaining_models > 1 and remaining <= REVIEW_SHORT_BUDGET_THRESHOLD_SECONDS:
+        # On short-lived runtimes (e.g. Vercel 270s), cap upper tiers so two slow
+        # models cannot starve the fast flash-lite fallback at the end of the chain.
+        fast_reserve = (
+            30
+            if remaining_models == 2 and model and "flash-lite" in model
+            else REVIEW_FAST_FALLBACK_RESERVE_SECONDS
+        )
+        tier_cap = REVIEW_SHORT_BUDGET_TIER_SECONDS.get(model or "", 45)
+        max_for_this = remaining - fast_reserve
+        if max_for_this >= REVIEW_MIN_MODEL_SECONDS:
+            return now + min(tier_cap, max_for_this)
     if reserve_fallback and remaining >= 2 * REVIEW_MIN_MODEL_SECONDS + REVIEW_FALLBACK_SETUP_SECONDS:
-        # Only the first actual model attempt splits time. Fast failures may
-        # still reach further models; a fallback may use all remaining time.
+        # Only the first actual model attempt splits time on long budgets.
         return now + (remaining - REVIEW_FALLBACK_SETUP_SECONDS) / 2
     return cutoff
+
+
+def review_thinking_config(model: str, *, fast_mode: bool = False) -> Any | None:
+    """Bound Gemini thinking tokens to reduce latency and avoid MAX_TOKENS truncation."""
+    if (
+        "thinking_config" not in types.GenerateContentConfig.model_fields
+        or not hasattr(types, "ThinkingConfig")
+    ):
+        return None
+    raw_override = os.getenv("REVIEW_THINKING_BUDGET", "").strip()
+    if raw_override:
+        try:
+            override = int(raw_override)
+            if override >= 0:
+                return types.ThinkingConfig(thinking_budget=0 if fast_mode else override)
+        except ValueError:
+            pass
+    if fast_mode or "flash-lite" in model:
+        budget = 0
+    elif "flash" in model:
+        budget = 1024
+    else:
+        budget = 1024 if os.getenv("VERCEL") == "1" else 2048
+    return types.ThinkingConfig(thinking_budget=budget)
+
+
+def compact_diff_for_fast_fallback(diff_text: str, limit: int = FAST_FALLBACK_DIFF_CHARS) -> str:
+    """Trim large diffs for fast-mode fallback while prioritizing source files."""
+    if len(diff_text) <= limit:
+        return diff_text
+    sections = re.split(r"(?=^=== File: )", diff_text, flags=re.MULTILINE)
+    if len(sections) <= 1:
+        return diff_text[:limit]
+    low_priority_suffixes = (".lock", ".json", ".yaml", ".yml", ".md", ".snap", ".svg")
+
+    def priority(section: str) -> tuple[int, int]:
+        header = section.splitlines()[0].lower() if section else ""
+        is_low = any(suffix in header for suffix in low_priority_suffixes)
+        return (1 if is_low else 0, len(section))
+
+    ordered = sorted((s for s in sections if s), key=priority)
+    kept: list[str] = []
+    used = 0
+    for section in ordered:
+        remaining = limit - used
+        if remaining <= 0:
+            break
+        if len(section) <= remaining:
+            kept.append(section)
+            used += len(section)
+        elif not kept or remaining >= 500:
+            kept.append(section[:remaining])
+            used += remaining
+            break
+    return "".join(kept)
 
 
 class DailyQuotaExceeded(Exception):
@@ -365,8 +446,13 @@ def call_gemini_review(
     model: str = DEFAULT_GEMINI_MODEL,
     artifact_context: Mapping[str, Any] | None = None,
     deadline: float | None = None,
+    *,
+    fast_mode: bool = False,
 ) -> ReviewResult:
-    user_prompt = build_review_prompt(pr_title, pr_body, diff_text, artifact_context)
+    effective_diff = compact_diff_for_fast_fallback(diff_text) if fast_mode else diff_text
+    effective_artifacts = None if fast_mode else artifact_context
+    user_prompt = build_review_prompt(pr_title, pr_body, effective_diff, effective_artifacts)
+    thinking_config = review_thinking_config(model, fast_mode=fast_mode)
     model_seconds = review_model_seconds(model, user_prompt)
     model_deadline = time.monotonic() + model_seconds
     if deadline is not None:
@@ -376,6 +462,7 @@ def call_gemini_review(
             return call_gemini_json(
                 api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, model_deadline,
                 temperature=0, attempts=1, timeout_ms=model_seconds * 1000,
+                thinking_config=thinking_config,
             )
         except ModelUnavailable as exc:
             if exc.http_status != 503 or attempt or model_deadline - time.monotonic() < 7:
@@ -399,6 +486,7 @@ def call_gemini_json(
     *, usage: dict[str, Any] | None = None, attempts: int = MODEL_ATTEMPTS,
     temperature: float = 0.2,
     timeout_ms: int = MODEL_TIMEOUT_MS,
+    thinking_config: Any | None = None,
 ) -> ResultModel:
     """Shared bounded Gemini call; schemas decide review vs testcase output."""
     enforce_zero_cost_guard(model, system_prompt + user_prompt)
@@ -419,6 +507,8 @@ def call_gemini_json(
     extra_config: dict[str, Any] = {}
     if (usage is not None or schema is ReviewResult) and "automatic_continuation" in types.GenerateContentConfig.model_fields:
         extra_config["automatic_continuation"] = False
+    if thinking_config is not None and "thinking_config" in types.GenerateContentConfig.model_fields:
+        extra_config["thinking_config"] = thinking_config
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
@@ -432,18 +522,41 @@ def call_gemini_json(
         ),
     )
     try:
-        response = client.models.generate_content(
-            model=model,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                temperature=temperature,
-                max_output_tokens=MAX_OUTPUT_TOKENS,
-                response_mime_type="application/json",
-                response_schema=gemini_response_schema(schema),
-                **extra_config,
-            ),
-        )
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=temperature,
+                    max_output_tokens=MAX_OUTPUT_TOKENS,
+                    response_mime_type="application/json",
+                    response_schema=gemini_response_schema(schema),
+                    **extra_config,
+                ),
+            )
+        except errors.APIError as exc:
+            if (
+                exc.code == 400
+                and "thinking_config" in extra_config
+                and "thinking" in str(exc).lower()
+            ):
+                logger.info("Model %s rejected thinking_config; retrying without it", model)
+                extra_config.pop("thinking_config", None)
+                response = client.models.generate_content(
+                    model=model,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=temperature,
+                        max_output_tokens=MAX_OUTPUT_TOKENS,
+                        response_mime_type="application/json",
+                        response_schema=gemini_response_schema(schema),
+                        **extra_config,
+                    ),
+                )
+            else:
+                raise
         metadata = response.usage_metadata
         if metadata is not None:
             for key, field in (("prompt_tokens", "prompt_token_count"), ("output_tokens", "candidates_token_count"),
@@ -721,32 +834,55 @@ def _run_pr_review(
     skipped = []
     last_unavailable = None
     attempted = 0
+    attempts_log: list[str] = []
+    had_timeout = False
     for index, candidate in enumerate(candidates):
-        review_attempt_deadline(deadline)
+        remaining_models = len(candidates) - index
+        try:
+            review_attempt_deadline(deadline)
+        except ReviewBudgetExceeded:
+            return {"status": "budget_exhausted", "attempts": attempts_log}
         if not state.acquire(candidate):
             skipped.append(candidate)
             progress.phase(f"`{candidate}` đang tạm nghỉ hoặc được thử phục hồi; đang chọn model tiếp theo.")
             continue
-        progress.phase(f"Đã chuẩn bị context. Đang chờ `{candidate}` phân tích code…")
+        remaining_analysis = deadline - REVIEW_RESULT_RESERVE_SECONDS - time.monotonic()
+        fast_mode = (
+            (remaining_models == 1 or "flash-lite" in candidate)
+            and (had_timeout or remaining_analysis < 60)
+        )
+        phase_note = " (chế độ nhanh, rút gọn context)" if fast_mode else ""
+        progress.phase(f"Đã chuẩn bị context. Đang chờ `{candidate}` phân tích code{phase_note}…")
+        attempt_started = time.monotonic()
         try:
             attempt_deadline = review_attempt_deadline(
-                deadline, reserve_fallback=attempted == 0 and index + 1 < len(candidates),
+                deadline,
+                reserve_fallback=attempted == 0 and index + 1 < len(candidates),
+                remaining_models=remaining_models,
+                model=candidate,
             )
             attempted += 1
             logger.info(
-                "Review attempt model=%s attempt=%s budget_seconds=%.1f remaining_seconds=%.1f",
-                candidate, attempted, attempt_deadline - time.monotonic(), deadline - time.monotonic(),
+                "Review attempt model=%s attempt=%s fast_mode=%s budget_seconds=%.1f remaining_seconds=%.1f",
+                candidate, attempted, fast_mode, attempt_deadline - time.monotonic(), deadline - time.monotonic(),
             )
-            review = call_gemini_review(
-                api_key=gemini_api_key,
-                pr_title=pr_info.get("title", ""),
-                pr_body=pr_info.get("body", ""),
-                diff_text=diff_text,
-                model=candidate,
-                artifact_context=artifact_context,
-                deadline=attempt_deadline,
-            )
+            call_kwargs: dict[str, Any] = {
+                "api_key": gemini_api_key,
+                "pr_title": pr_info.get("title", ""),
+                "pr_body": pr_info.get("body", ""),
+                "diff_text": diff_text,
+                "model": candidate,
+                "artifact_context": artifact_context,
+                "deadline": attempt_deadline,
+            }
+            if fast_mode:
+                call_kwargs["fast_mode"] = True
+            review = call_gemini_review(**call_kwargs)
+        except ReviewBudgetExceeded:
+            return {"status": "budget_exhausted", "attempts": attempts_log}
         except DailyQuotaExceeded:
+            elapsed = max(0.0, time.monotonic() - attempt_started)
+            attempts_log.append(f"`{candidate}`: daily_quota ({elapsed:.0f}s)")
             state.failure(candidate, "daily_quota")
             if index + 1 < len(candidates):
                 message = (
@@ -767,6 +903,10 @@ def _run_pr_review(
             progress.phase(message)
             continue
         except ModelUnavailable as exc:
+            elapsed = max(0.0, time.monotonic() - attempt_started)
+            attempts_log.append(f"`{candidate}`: {exc.reason} ({elapsed:.0f}s)")
+            if exc.reason in {"timeout", "incomplete_response"}:
+                had_timeout = True
             state.failure(candidate, exc.reason)
             last_unavailable = exc
             descriptions = {
@@ -795,19 +935,21 @@ def _run_pr_review(
                 "Bạn có thể thử lại bằng `@gwen review`."
             )
             return {"status": "unavailable", "model": candidate, "reason": exc.reason,
-                    "message": message}
+                    "message": message, "attempts": attempts_log}
         except Exception:
             state.release(candidate)
             raise
 
         state.success(candidate)
-        report_count = len(artifact_context["reports"])
+        report_count = 0 if fast_mode else len(artifact_context["reports"])
         context_note = f"Context: PR description + {report_count} artifact report(s)."
-        if artifact_context["notes"]:
+        if fast_mode:
+            context_note += " ⚡ Chế độ review nhanh (context rút gọn do giới hạn thời gian)."
+        elif artifact_context["notes"]:
             context_note += " Một số artifact không có/không đọc được; xem giới hạn context trong review."
         review.summary = f"Model: `{candidate}`\n\n{context_note}\n\n{review.summary}"
         result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file, deadline=deadline)
-        return {"status": "reviewed", "model": candidate, **result}
+        return {"status": "reviewed", "model": candidate, **({"fast_mode": True} if fast_mode else {}), **result}
     if skipped:
         message = "Các model còn lại đang tạm nghỉ hoặc được thử phục hồi. Hãy gọi review lại sau."
         progress.phase(message)

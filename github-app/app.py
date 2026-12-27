@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+from typing import Literal
 
 import jwt
 import requests
@@ -11,6 +12,12 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from job_admission import AdmissionUnavailable, JobAdmission
+from job_queue import (
+    QStashQueue,
+    QueueUnavailable,
+    decode_dlq_job_payload,
+    verify_qstash_signature,
+)
 from review import (
     CostGuardError, DEFAULT_GEMINI_MODEL, REVIEW_BUDGET_SECONDS, github_headers,
     post_status_comment, review_total_seconds, run_pr_review,
@@ -308,6 +315,39 @@ async def webhook(
             task, decision.status, decision.active_comment_id,
         )
         return {"status": decision.status, "repo": repo, "pr_number": str(pr_number)}
+    if decision.status in ('accepted', 'unmanaged'):
+        queue = QStashQueue()
+        if queue.configured:
+            budget = REVIEW_BUDGET_SECONDS if task == 'testcase' else review_total_seconds()
+            job_payload = {
+                "repo": repo,
+                "pr_number": int(pr_number),
+                "installation_id": int(installation_id),
+                "comment_id": comment_id,
+                "task": task,
+                "owner": admission.owner if decision.status == "accepted" else "",
+                "budget": budget,
+            }
+            dedup_id = f"{repo.lower()}:{comment_id}:{task}" if comment_id else None
+            try:
+                message_id = await run_in_threadpool(
+                    queue.enqueue, job_payload, deduplication_id=dedup_id,
+                )
+            except QueueUnavailable:
+                if decision.status == 'accepted':
+                    await run_in_threadpool(admission.release)
+                logger.warning("Durable queue unavailable; webhook not scheduled for %s#%s", repo, pr_number)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Không thể đưa yêu cầu vào hàng đợi xử lý; vui lòng thử lại sau.",
+                    headers={"Retry-After": "15"},
+                ) from None
+            return {
+                "status": "enqueued",
+                "message_id": message_id,
+                "repo": repo,
+                "pr_number": str(pr_number),
+            }
     if decision.status == 'accepted':
         background_tasks.add_task(
             _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
@@ -316,3 +356,93 @@ async def webhook(
         # Preserve existing operation when Redis is intentionally not configured.
         background_tasks.add_task(handler, repo, int(pr_number), int(installation_id), comment_id)
     return {"status": "queued", "repo": repo, "pr_number": str(pr_number)}
+
+
+@app.post("/internal/worker")
+async def internal_worker(
+    request: Request,
+    upstash_signature: str | None = Header(default=None, alias="Upstash-Signature"),
+) -> dict[str, str]:
+    """Durable worker endpoint invoked by Upstash QStash (e.g. on Cloud Run)."""
+    raw_body = await request.body()
+    expected_url = os.getenv("QSTASH_WORKER_URL", "").strip() or None
+    try:
+        verify_qstash_signature(upstash_signature, raw_body, expected_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from None
+
+    payload = await request.json()
+    repo = payload.get("repo")
+    pr_number = payload.get("pr_number")
+    installation_id = payload.get("installation_id")
+    comment_id = payload.get("comment_id")
+    task = payload.get("task")
+    owner = payload.get("owner") or ""
+    budget = payload.get("budget")
+
+    if not repo or not pr_number or not installation_id or task not in ("review", "testcase"):
+        raise HTTPException(status_code=400, detail="Payload worker không hợp lệ")
+
+    handler = _handle_testcase_job if task == "testcase" else _handle_review_job
+    if owner:
+        effective_budget = (
+            int(budget)
+            if isinstance(budget, int) and budget > 0
+            else (REVIEW_BUDGET_SECONDS if task == "testcase" else review_total_seconds())
+        )
+        admission = JobAdmission(
+            repo, int(pr_number), task, comment_id, effective_budget, owner=str(owner),
+        )
+        await run_in_threadpool(
+            _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
+        )
+    else:
+        await run_in_threadpool(handler, repo, int(pr_number), int(installation_id), comment_id)
+    return {"status": "completed", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
+
+
+@app.post("/internal/dlq")
+async def internal_dlq(
+    request: Request,
+    upstash_signature: str | None = Header(default=None, alias="Upstash-Signature"),
+) -> dict[str, str]:
+    """Failure callback invoked by Upstash QStash after retries are exhausted."""
+    raw_body = await request.body()
+    expected_url = os.getenv("QSTASH_FAILURE_CALLBACK_URL", "").strip() or None
+    try:
+        verify_qstash_signature(upstash_signature, raw_body, expected_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from None
+
+    envelope = await request.json()
+    payload = decode_dlq_job_payload(envelope if isinstance(envelope, dict) else {})
+    repo = payload.get("repo")
+    pr_number = payload.get("pr_number")
+    installation_id = payload.get("installation_id")
+    comment_id = payload.get("comment_id")
+    raw_task = payload.get("task")
+    task: Literal["review", "testcase"] = "testcase" if raw_task == "testcase" else "review"
+    owner = payload.get("owner") or ""
+
+    if repo and pr_number and owner:
+        admission = JobAdmission(str(repo), int(pr_number), task, comment_id, REVIEW_BUDGET_SECONDS, owner=str(owner))
+        await run_in_threadpool(admission.release)
+
+    if repo and pr_number and installation_id:
+        def notify_dlq() -> None:
+            try:
+                token = _get_installation_token(int(installation_id))
+                post_status_comment(
+                    str(repo),
+                    int(pr_number),
+                    github_headers(token),
+                    f"⚠️ **Tác vụ {task} thất bại sau tất cả các lần thử lại của hàng đợi.** "
+                    "Kiểm tra trạng thái trên PR và gọi lại bằng comment mới nếu cần.",
+                    comment_id if isinstance(comment_id, int) else None,
+                    task=task,
+                )
+            except Exception:
+                logger.exception("Không thể đăng thông báo DLQ cho %s#%s", repo, pr_number)
+
+        await run_in_threadpool(notify_dlq)
+    return {"status": "recorded"}

@@ -148,6 +148,17 @@ class ReviewProgressTests(unittest.TestCase):
             self.assertNotIn(ANIMATION_URL, self.update.call_args.kwargs["json"]["body"])
         self.delete.assert_not_called()
 
+    def test_budget_exhausted_includes_attempt_history_when_present(self):
+        with self.progress() as progress:
+            progress.finish({
+                "status": "budget_exhausted",
+                "attempts": ["`gemini-4-hydrogen`: timeout (65s)", "`gemini-3.8-flash`: timeout (55s)"],
+            })
+        body = self.update.call_args.kwargs["json"]["body"]
+        self.assertIn("Các lượt đã thử", body)
+        self.assertIn("gemini-4-hydrogen", body)
+        self.assertIn("gemini-3.8-flash", body)
+
     def test_progress_api_failure_does_not_block_work(self):
         self.post.side_effect = requests.HTTPError("403")
         with self.progress() as progress:

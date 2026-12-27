@@ -167,6 +167,9 @@ class ReviewProgress:
             message = ("⏱️ **Đã dừng vì thời gian còn lại không đủ cho lượt phân tích tiếp theo.** "
                        "Bot giữ thời gian để công bố trạng thái và không tiếp tục chuyển model. "
                        "Review có thể chưa hoàn tất. Kiểm tra kết quả trên PR trước khi gọi lại bằng `@gwen review`.")
+            attempts = result.get("attempts")
+            if isinstance(attempts, list) and attempts:
+                message += "\n\n**Các lượt đã thử:** " + " → ".join(str(item) for item in attempts)
         else:
             message = "ℹ️ Tác vụ đã kết thúc. Kiểm tra kết quả và comment trạng thái trên PR."
         self._update(f"{message}\n\nThời gian xử lý: {time.monotonic() - self.started:.0f} giây.")
