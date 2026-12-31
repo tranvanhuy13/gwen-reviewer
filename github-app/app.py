@@ -3,7 +3,9 @@ import hmac
 import logging
 import os
 import re
+import threading
 import time
+from contextvars import ContextVar
 from typing import Literal
 
 import jwt
@@ -49,6 +51,19 @@ ALLOWED_USERS = {
     for u in os.getenv("ALLOWED_USERS", "tranvanhuy13").split(",")
     if u.strip()
 }
+INSTALLATION_TOKEN_TTL_SECONDS = 3000
+_INSTALLATION_TOKEN_CACHE: dict[int, tuple[str, float]] = {}
+_INSTALLATION_TOKEN_LOCK = threading.Lock()
+_DURABLE_WORKER_MODE: ContextVar[bool] = ContextVar("gwen_durable_worker_mode", default=False)
+
+
+class RetryableWorkerError(RuntimeError):
+    """Transient worker failure that should be retried by QStash without releasing lease."""
+
+
+def _clear_installation_token_cache() -> None:
+    with _INSTALLATION_TOKEN_LOCK:
+        _INSTALLATION_TOKEN_CACHE.clear()
 
 
 def _get_private_key() -> str:
@@ -85,6 +100,12 @@ def _create_app_jwt() -> str:
 
 
 def _get_installation_token(installation_id: int) -> str:
+    now = time.monotonic()
+    with _INSTALLATION_TOKEN_LOCK:
+        cached = _INSTALLATION_TOKEN_CACHE.get(installation_id)
+        if cached and cached[1] > now:
+            return cached[0]
+
     app_jwt = _create_app_jwt()
     url = f"https://api.github.com/app/installations/{installation_id}/access_tokens"
     resp = requests.post(
@@ -97,7 +118,10 @@ def _get_installation_token(installation_id: int) -> str:
         timeout=30,
     )
     resp.raise_for_status()
-    return resp.json()["token"]
+    token = str(resp.json()["token"])
+    with _INSTALLATION_TOKEN_LOCK:
+        _INSTALLATION_TOKEN_CACHE[installation_id] = (token, time.monotonic() + INSTALLATION_TOKEN_TTL_SECONDS)
+    return token
 
 
 def _react_to_mention(repo: str, comment_id: int | None, token: str) -> None:
@@ -122,10 +146,20 @@ def _handle_review_job(
     logger.info("Bắt đầu review %s#%s model=%s", repo, pr_number, GEMINI_MODEL)
     try:
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
-        token = _get_installation_token(installation_id)
+        try:
+            token = _get_installation_token(installation_id)
+        except requests.RequestException as exc:
+            if _DURABLE_WORKER_MODE.get():
+                raise RetryableWorkerError("Lỗi tạm thời khi lấy GitHub installation token") from exc
+            raise
         _react_to_mention(repo, request_comment_id, token)
         if not gemini_api_key:
             logger.error("Thiếu GEMINI_API_KEY trên server")
+            post_status_comment(
+                repo, pr_number, github_headers(token),
+                "Không thể chạy review vì thiếu `GEMINI_API_KEY` trên server.",
+                request_comment_id,
+            )
             return
 
         result = run_pr_review(
@@ -141,6 +175,8 @@ def _handle_review_job(
             "Kết quả review %s#%s sau %.1fs -> %s",
             repo, pr_number, time.monotonic() - started, result,
         )
+    except RetryableWorkerError:
+        raise
     except CostGuardError as guard_err:
         logger.warning("Cost guard chặn job %s#%s: %s", repo, pr_number, guard_err)
     except Exception:
@@ -166,11 +202,18 @@ def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=No
     token = None
     try:
         api_key = os.environ.get("GEMINI_API_KEY", "")
-        token = _get_installation_token(installation_id)
+        try:
+            token = _get_installation_token(installation_id)
+        except requests.RequestException as exc:
+            if _DURABLE_WORKER_MODE.get():
+                raise RetryableWorkerError("Lỗi tạm thời khi lấy GitHub installation token") from exc
+            raise
         _react_to_mention(repo, request_comment_id, token)
         if not api_key:
             raise ValueError("Thiếu GEMINI_API_KEY")
         run_pr_testcase(repo, pr_number, token, api_key, GEMINI_TESTCASE_MODEL, request_comment_id)
+    except RetryableWorkerError:
+        raise
     except Exception:
         logger.exception("Lỗi testcase %s#%s", repo, pr_number)
         if token:
@@ -223,6 +266,7 @@ def _handle_admission_notice(repo, pr_number, installation_id, comment_id, task,
 
 
 def _run_admitted_job(handler, admission, repo, pr_number, installation_id, comment_id, task):
+    should_release = True
     try:
         try:
             ready = admission.start()
@@ -233,8 +277,13 @@ def _run_admitted_job(handler, admission, repo, pr_number, installation_id, comm
             handler(repo, pr_number, installation_id, comment_id)
         else:
             _handle_admission_notice(repo, pr_number, installation_id, comment_id, task, 'expired')
+    except RetryableWorkerError:
+        # Preserve the admission lease so QStash retries can still run under the same owner.
+        should_release = False
+        raise
     finally:
-        admission.release()
+        if should_release:
+            admission.release()
 
 
 @app.post("/webhook", status_code=202)
@@ -384,20 +433,29 @@ async def internal_worker(
         raise HTTPException(status_code=400, detail="Payload worker không hợp lệ")
 
     handler = _handle_testcase_job if task == "testcase" else _handle_review_job
-    if owner:
-        effective_budget = (
-            int(budget)
-            if isinstance(budget, int) and budget > 0
-            else (REVIEW_BUDGET_SECONDS if task == "testcase" else review_total_seconds())
-        )
-        admission = JobAdmission(
-            repo, int(pr_number), task, comment_id, effective_budget, owner=str(owner),
-        )
-        await run_in_threadpool(
-            _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
-        )
-    else:
-        await run_in_threadpool(handler, repo, int(pr_number), int(installation_id), comment_id)
+    mode_token = _DURABLE_WORKER_MODE.set(True)
+    try:
+        if owner:
+            effective_budget = (
+                int(budget)
+                if isinstance(budget, int) and budget > 0
+                else (REVIEW_BUDGET_SECONDS if task == "testcase" else review_total_seconds())
+            )
+            admission = JobAdmission(
+                repo, int(pr_number), task, comment_id, effective_budget, owner=str(owner),
+            )
+            await run_in_threadpool(
+                _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
+            )
+        else:
+            await run_in_threadpool(handler, repo, int(pr_number), int(installation_id), comment_id)
+    except RetryableWorkerError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Lỗi kết nối tạm thời trên worker; yêu cầu sẽ được thử lại.",
+        ) from exc
+    finally:
+        _DURABLE_WORKER_MODE.reset(mode_token)
     return {"status": "completed", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
 
 

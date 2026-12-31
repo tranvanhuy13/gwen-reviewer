@@ -4,6 +4,8 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import PurePosixPath
 from typing import Any, Literal, Mapping, TypeVar
 
 import httpx
@@ -36,7 +38,20 @@ ALLOWED_FREE_MODELS = frozenset(MODEL_PRIORITY)
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
 MAX_DIFF_CHARS = 120_000
 MAX_EST_INPUT_TOKENS = 40_000
-MAX_OUTPUT_TOKENS = 4_096
+MAX_OUTPUT_TOKENS = 8_192
+NOISE_DIFF_FILENAMES = frozenset({
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "cargo.lock",
+    "pipfile.lock",
+    "composer.lock",
+    "gemfile.lock",
+})
+NOISE_DIFF_SUFFIXES = (".lock", ".min.js", ".min.css", ".map", ".snap", ".svg")
+CONFIG_DIFF_SUFFIXES = (".json", ".yaml", ".yml", ".toml", ".ini", ".cfg")
+DOC_DIFF_SUFFIXES = (".md", ".rst", ".txt")
 ResultModel = TypeVar("ResultModel", bound=BaseModel)
 REVIEW_BUDGET_SECONDS = 210
 REVIEW_TOTAL_SECONDS = 1260
@@ -142,7 +157,12 @@ def review_attempt_deadline(
     return cutoff
 
 
-def review_thinking_config(model: str, *, fast_mode: bool = False) -> Any | None:
+def review_thinking_config(
+    model: str,
+    *,
+    fast_mode: bool = False,
+    prompt_chars: int | None = None,
+) -> Any | None:
     """Bound Gemini thinking tokens to reduce latency and avoid MAX_TOKENS truncation."""
     if (
         "thinking_config" not in types.GenerateContentConfig.model_fields
@@ -159,6 +179,8 @@ def review_thinking_config(model: str, *, fast_mode: bool = False) -> Any | None
             pass
     if fast_mode or "flash-lite" in model:
         budget = 0
+    elif prompt_chars is not None and prompt_chars < 6_000:
+        budget = 512
     elif "flash" in model:
         budget = 1024
     else:
@@ -170,7 +192,7 @@ def compact_diff_for_fast_fallback(diff_text: str, limit: int = FAST_FALLBACK_DI
     """Trim large diffs for fast-mode fallback while prioritizing source files."""
     if len(diff_text) <= limit:
         return diff_text
-    sections = re.split(r"(?=^=== File: )", diff_text, flags=re.MULTILINE)
+    sections = re.split(r"(?=^(?:###|===) File: )", diff_text, flags=re.MULTILINE)
     if len(sections) <= 1:
         return diff_text[:limit]
     low_priority_suffixes = (".lock", ".json", ".yaml", ".yml", ".md", ".snap", ".svg")
@@ -379,15 +401,51 @@ def parse_and_annotate_patch(patch: str) -> tuple[str, list[set[int]]]:
     return "\n".join(annotated_lines), hunks_right_lines
 
 
+def _is_noise_diff_file(filename: str) -> bool:
+    lower = filename.lower()
+    name = PurePosixPath(lower).name
+    return name in NOISE_DIFF_FILENAMES or lower.endswith(NOISE_DIFF_SUFFIXES)
+
+
+def _diff_file_priority(filename: str) -> int:
+    lower = filename.lower()
+    path = PurePosixPath(lower)
+    name = path.name
+    if lower.endswith(DOC_DIFF_SUFFIXES):
+        return 3
+    if (
+        name.startswith("test_")
+        or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.js"))
+        or "tests" in path.parts
+        or "__tests__" in path.parts
+    ):
+        return 2
+    if lower.endswith(CONFIG_DIFF_SUFFIXES) or name in {"dockerfile", "makefile"}:
+        return 1
+    return 0
+
+
 def build_diff_payload(files: list[dict]) -> tuple[str, dict[str, list[set[int]]]]:
     chunks: list[str] = []
     valid_hunks_by_file: dict[str, list[set[int]]] = {}
     total_chars = 0
 
-    for f in files:
+    ordered_files = sorted(
+        (f for f in files if f.get("filename")),
+        key=lambda f: (1 if _is_noise_diff_file(str(f["filename"])) else 0, _diff_file_priority(str(f["filename"]))),
+    )
+
+    for f in ordered_files:
         filename = f.get("filename")
         patch = f.get("patch")
         if not filename or not patch:
+            continue
+
+        if _is_noise_diff_file(filename):
+            note = f"### File: {filename} (status: {f.get('status')}) [bỏ qua patch file lock/tự sinh]\n"
+            if total_chars + len(note) <= MAX_DIFF_CHARS:
+                chunks.append(note)
+                total_chars += len(note)
             continue
 
         annotated, hunks = parse_and_annotate_patch(patch)
@@ -431,8 +489,21 @@ def build_review_prompt(
     }
     budget = MAX_EST_INPUT_TOKENS * 3 - len(SYSTEM_PROMPT) - 2_000
     prompt = json.dumps(payload, ensure_ascii=False)
+    if len(prompt) > budget and payload["diff"]:
+        sections = re.split(r"(?=^### File: )", payload["diff"], flags=re.MULTILINE)
+        if len(sections) > 1:
+            while len(prompt) > budget and len(sections) > 1:
+                sections.pop()
+                payload["diff"] = "".join(sections)
+                payload["diff_truncated"] = True
+                prompt = json.dumps(payload, ensure_ascii=False)
     while len(prompt) > budget and payload["diff"]:
-        payload["diff"] = payload["diff"][:max(0, len(payload["diff"]) - (len(prompt) - budget) - 64)]
+        cut = max(0, len(payload["diff"]) - (len(prompt) - budget) - 64)
+        candidate = payload["diff"][:cut]
+        last_newline = candidate.rfind("\n")
+        if last_newline > cut // 2:
+            candidate = candidate[:last_newline]
+        payload["diff"] = candidate
         payload["diff_truncated"] = True
         prompt = json.dumps(payload, ensure_ascii=False)
     return prompt
@@ -448,11 +519,12 @@ def call_gemini_review(
     deadline: float | None = None,
     *,
     fast_mode: bool = False,
+    usage: dict[str, Any] | None = None,
 ) -> ReviewResult:
     effective_diff = compact_diff_for_fast_fallback(diff_text) if fast_mode else diff_text
     effective_artifacts = None if fast_mode else artifact_context
     user_prompt = build_review_prompt(pr_title, pr_body, effective_diff, effective_artifacts)
-    thinking_config = review_thinking_config(model, fast_mode=fast_mode)
+    thinking_config = review_thinking_config(model, fast_mode=fast_mode, prompt_chars=len(effective_diff))
     model_seconds = review_model_seconds(model, user_prompt)
     model_deadline = time.monotonic() + model_seconds
     if deadline is not None:
@@ -461,7 +533,7 @@ def call_gemini_review(
         try:
             return call_gemini_json(
                 api_key, user_prompt, SYSTEM_PROMPT, ReviewResult, model, model_deadline,
-                temperature=0, attempts=1, timeout_ms=model_seconds * 1000,
+                usage=usage, temperature=0, attempts=1, timeout_ms=model_seconds * 1000,
                 thinking_config=thinking_config,
             )
         except ModelUnavailable as exc:
@@ -662,6 +734,8 @@ def post_review(
     review: ReviewResult,
     valid_hunks_by_file: dict[str, list[set[int]]],
     deadline=None,
+    *,
+    stale: bool = False,
 ) -> dict:
     inline_comments: list[dict] = []
     fallback_comments: list[str] = []
@@ -686,15 +760,23 @@ def post_review(
         else:
             fallback_comments.append(format_fallback_comment(c))
 
-    event = "REQUEST_CHANGES" if has_blocker else "APPROVE"
+    event = "COMMENT" if stale else ("REQUEST_CHANGES" if has_blocker else "APPROVE")
 
-    summary_parts = [f"### 🤖 Gemini Code Review\n\n{review.summary}"]
-    if event == "APPROVE":
-        summary_parts.append(
+    base_summary_parts = [f"### 🤖 Gemini Code Review\n\n{review.summary}"]
+    if stale:
+        base_summary_parts.append(
+            f"\n⚠️ **Commit cũ (stale): PR đã đổi head khỏi `{commit_sha}` trong lúc review.** "
+            "Bot chỉ đăng nhận xét tham khảo (`COMMENT`), không tự động Approve/Request changes. "
+            "Hãy gọi lại `@gwen review` cho commit mới nhất."
+        )
+    elif event == "APPROVE":
+        base_summary_parts.append(
             "\n### ✅ Approve — Sẵn sàng để merge\n\n"
             "Gwen không phát hiện lỗi chặn merge trong phạm vi review. "
             "Code đã sẵn sàng để merge khi các kiểm tra CI và điều kiện bảo vệ nhánh được đáp ứng."
         )
+    base_summary = "\n".join(base_summary_parts)
+    summary_parts = list(base_summary_parts)
     if fallback_comments:
         summary_parts.append(
             "\n---\n**Các nhận xét ngoài phạm vi diff hunk (không thể gắn inline):**\n\n"
@@ -711,6 +793,8 @@ def post_review(
     }
 
     resp = requests.post(url, headers=headers, json=payload, timeout=request_timeout(deadline, 30))
+    posted_inline = len(inline_comments)
+    posted_fallback = len(fallback_comments)
 
     if resp.status_code == 422 and inline_comments:
         print(f"[WARN] GitHub API trả 422 khi đăng inline comment: {resp.text}. Chuyển sang fallback summary.")
@@ -718,18 +802,20 @@ def post_review(
         fallback_payload = {
             "commit_id": commit_sha,
             "body": (
-                summary_body + "\n\n"
+                base_summary + "\n\n"
                 "**Chi tiết nhận xét (đã gom tổng quan do giới hạn vị trí diff):**\n\n"
                 + "\n\n".join(all_fallback)
             ),
             "event": event,
         }
         resp = requests.post(url, headers=headers, json=fallback_payload, timeout=request_timeout(deadline, 30))
+        posted_inline = 0
+        posted_fallback = len(all_fallback)
 
     resp.raise_for_status()
-    print(f"[OK] Đã đăng review ({event}) với {len(inline_comments)} inline comment(s) cho {repo}#{pr_number}.")
+    print(f"[OK] Đã đăng review ({event}) với {posted_inline} inline comment(s) cho {repo}#{pr_number}.")
     react_to_review(resp, headers, event, deadline)
-    return {"event": event, "inline_comments": len(inline_comments), "fallback_comments": len(fallback_comments)}
+    return {"event": event, "inline_comments": posted_inline, "fallback_comments": posted_fallback}
 
 
 def react_to_review(response: requests.Response, headers: dict[str, str], event: str, deadline=None) -> None:
@@ -817,9 +903,12 @@ def _run_pr_review(
 ) -> dict:
     headers = github_headers(github_token)
     preparation_deadline = deadline - REVIEW_RESULT_RESERVE_SECONDS - REVIEW_MIN_MODEL_SECONDS
-    pr_info = get_pr_info(repo, pr_number, headers, deadline=preparation_deadline)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pr_info_future = pool.submit(get_pr_info, repo, pr_number, headers, deadline=preparation_deadline)
+        pr_files_future = pool.submit(get_pr_files, repo, pr_number, headers, deadline=preparation_deadline)
+        pr_info = pr_info_future.result()
+        files = pr_files_future.result()
     commit_sha = pr_info["head"]["sha"]
-    files = get_pr_files(repo, pr_number, headers, deadline=preparation_deadline)
 
     diff_text, valid_hunks_by_file = build_diff_payload(files)
     if not diff_text.strip():
@@ -835,6 +924,7 @@ def _run_pr_review(
     last_unavailable = None
     attempted = 0
     attempts_log: list[str] = []
+    usage: dict[str, Any] = {"calls": []}
     had_timeout = False
     for index, candidate in enumerate(candidates):
         remaining_models = len(candidates) - index
@@ -874,6 +964,7 @@ def _run_pr_review(
                 "model": candidate,
                 "artifact_context": artifact_context,
                 "deadline": attempt_deadline,
+                "usage": usage,
             }
             if fast_mode:
                 call_kwargs["fast_mode"] = True
@@ -923,7 +1014,7 @@ def _run_pr_review(
             detail = (f"HTTP {exc.http_status}" if exc.http_status is not None else
                       "timeout cục bộ" if exc.reason == "timeout" else exc.reason)
             message = f"`{candidate}` {descriptions[exc.reason]} ({detail}). "
-            if (exc.http_status in (503, 504) or exc.reason in {
+            if (exc.http_status in (404, 500, 502, 503, 504) or exc.reason in {
                 "timeout", "invalid_response", "incomplete_response",
             }) and index + 1 < len(candidates):
                 message += ("đang chuyển xuống "
@@ -941,6 +1032,14 @@ def _run_pr_review(
             raise
 
         state.success(candidate)
+        stale = False
+        try:
+            current_pr = get_pr_info(repo, pr_number, headers, deadline=deadline)
+            current_sha = (current_pr.get("head") or {}).get("sha")
+            if isinstance(current_sha, str) and current_sha and current_sha != commit_sha:
+                stale = True
+        except (requests.RequestException, ReviewBudgetExceeded, KeyError, TypeError):
+            logger.warning("Không thể kiểm tra lại head SHA trước khi đăng review %s#%s", repo, pr_number)
         report_count = 0 if fast_mode else len(artifact_context["reports"])
         context_note = f"Context: PR description + {report_count} artifact report(s)."
         if fast_mode:
@@ -948,8 +1047,24 @@ def _run_pr_review(
         elif artifact_context["notes"]:
             context_note += " Một số artifact không có/không đọc được; xem giới hạn context trong review."
         review.summary = f"Model: `{candidate}`\n\n{context_note}\n\n{review.summary}"
-        result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file, deadline=deadline)
-        return {"status": "reviewed", "model": candidate, **({"fast_mode": True} if fast_mode else {}), **result}
+        post_kwargs: dict[str, Any] = {"deadline": deadline}
+        if stale:
+            post_kwargs["stale"] = True
+        result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file, **post_kwargs)
+        logger.info(
+            "Review metrics %s#%s request=%s %s",
+            repo,
+            pr_number,
+            request_comment_id,
+            json.dumps({"model": candidate, "fast_mode": fast_mode, "stale": stale, "calls": usage["calls"]}, ensure_ascii=True),
+        )
+        return {
+            "status": "reviewed",
+            "model": candidate,
+            **({"fast_mode": True} if fast_mode else {}),
+            **({"stale": True} if stale else {}),
+            **result,
+        }
     if skipped:
         message = "Các model còn lại đang tạm nghỉ hoặc được thử phục hồi. Hãy gọi review lại sau."
         progress.phase(message)

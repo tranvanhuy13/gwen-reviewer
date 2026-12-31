@@ -4,6 +4,7 @@ import io
 import json
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from typing import Any, TypedDict
 from urllib.parse import urlparse
@@ -114,7 +115,7 @@ def get_artifact_context(repo: str, pr_info: dict, headers: dict, deadline: floa
         response.raise_for_status()
         runs = response.json().get("workflow_runs", [])
         used = 0
-        inspected = 0
+        selected_artifacts: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for run in runs[:5]:
             if run.get("head_sha") != head["sha"]:
                 continue
@@ -129,27 +130,45 @@ def get_artifact_context(repo: str, pr_info: dict, headers: dict, deadline: floa
             artifacts = response.json().get("artifacts", [])[:10]
             artifacts.sort(key=lambda item: item.get("name") != "gwen-ci-context")
             for artifact in artifacts:
-                if inspected >= 3 or used >= 12_000:
+                if len(selected_artifacts) >= 3:
                     break
                 if artifact.get("expired") or artifact.get("size_in_bytes", 0) > MAX_ARCHIVE_BYTES:
                     result["notes"].append("Skipped expired or oversized artifact")
                     continue
-                inspected += 1
-                try:
-                    data = download_artifact(repo, int(artifact["id"]), headers, timeout())
-                    text = read_artifact_zip(data, 12_000 - used)
-                except (requests.RequestException, ValueError, zipfile.BadZipFile, RuntimeError, EOFError):
-                    result["notes"].append("Could not read an artifact; review uses other available context")
-                    continue
-                if text:
-                    used += len(text)
-                    result["reports"].append({
-                        "artifact": artifact.get("name", "report"),
-                        "run_id": run["id"], "head_sha": head["sha"],
-                        "conclusion": run.get("conclusion"), "text": text,
-                    })
-            if inspected >= 3 or used >= 12_000:
+                selected_artifacts.append((run, artifact))
+            if len(selected_artifacts) >= 3:
                 break
+
+        def fetch_one(artifact_id: int) -> bytes | None:
+            try:
+                return download_artifact(repo, artifact_id, headers, timeout())
+            except (requests.RequestException, ValueError, TimeoutError):
+                return None
+
+        if len(selected_artifacts) > 1:
+            with ThreadPoolExecutor(max_workers=len(selected_artifacts)) as pool:
+                downloaded = list(pool.map(lambda pair: fetch_one(int(pair[1]["id"])), selected_artifacts))
+        else:
+            downloaded = [fetch_one(int(pair[1]["id"])) for pair in selected_artifacts]
+
+        for (run, artifact), data in zip(selected_artifacts, downloaded):
+            if used >= 12_000:
+                break
+            if data is None:
+                result["notes"].append("Could not read an artifact; review uses other available context")
+                continue
+            try:
+                text = read_artifact_zip(data, 12_000 - used)
+            except (ValueError, zipfile.BadZipFile, RuntimeError, EOFError):
+                result["notes"].append("Could not read an artifact; review uses other available context")
+                continue
+            if text:
+                used += len(text)
+                result["reports"].append({
+                    "artifact": artifact.get("name", "report"),
+                    "run_id": run["id"], "head_sha": head["sha"],
+                    "conclusion": run.get("conclusion"), "text": text,
+                })
         if not result["reports"]:
             result["notes"].append("No readable text artifacts found for the current PR head")
     except (requests.RequestException, ValueError, TimeoutError, KeyError):
