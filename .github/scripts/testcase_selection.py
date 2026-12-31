@@ -30,6 +30,35 @@ def added_lines(patch):
     return result
 
 
+def affected_lines(patch):
+    """Use added lines first; anchor deletion-only hunks to their nearest right-side line."""
+    added = added_lines(patch)
+    if added:
+        return added
+    anchors: set[int] = set()
+    line: int | None = None
+    hunk_has_delete = False
+    last_context: int | None = None
+    for raw in (patch or "").splitlines():
+        match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+        if match:
+            if hunk_has_delete and last_context is not None and last_context >= 1:
+                anchors.add(last_context)
+            line = int(match[1])
+            hunk_has_delete = False
+            last_context = line if line >= 1 else None
+        elif line is not None and raw.startswith("-"):
+            hunk_has_delete = True
+            if line >= 1:
+                anchors.add(line)
+        elif line is not None and not raw.startswith(("+", "\\")):
+            last_context = line
+            line += 1
+    if hunk_has_delete and last_context is not None and last_context >= 1:
+        anchors.add(last_context)
+    return anchors
+
+
 def compact_ci(artifacts, sha, repository):
     """Use only complete SHA/repository-bound JSON summaries, never raw logs as prompts."""
     result: dict[str, Any] = {"checks": [], "findings": [], "notes": []}
@@ -99,7 +128,7 @@ def eligible_changes(files, ci):
         if (not safe_path(path) or not path.endswith(".py") or file.get("status") == "removed"
                 or is_test(path)):
             continue
-        changed = added_lines(file.get("patch"))
+        changed = affected_lines(file.get("patch"))
         remaining = {line for line in changed if (path, line) not in diagnosed}
         excluded += len(changed) - len(remaining)
         if remaining:
@@ -151,16 +180,34 @@ def bounds(node) -> tuple[int, int]:
     return min([node.lineno] + [item.lineno for item in decorators]), node.end_lineno
 
 
+RISK_AST_NODES = (
+    ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.Raise,
+    ast.Compare, ast.BinOp, ast.BoolOp,
+)
+
+
+def _candidate_risk_score(name: str, node: ast.AST, changed_lines: list[int], description: str) -> int:
+    short_name = name.split(".")[-1]
+    score = min(len(changed_lines), 5)
+    if description and short_name in description:
+        score += 4
+    complexity = sum(1 for child in ast.walk(node) if isinstance(child, RISK_AST_NODES))
+    score += min(complexity * 2, 10)
+    if short_name in {"__repr__", "__str__"}:
+        score -= 4
+    return score
+
+
 class FocusedContext:
-    def __init__(self, source, files, ci, budget=MAX_CONTEXT_CHARS):
+    def __init__(self, source, files, ci, budget=MAX_CONTEXT_CHARS, *, description: str = ""):
         self.source = source["files"]
         self.notes = list(source["notes"])
         self.budget = budget
         self.fragments: list[dict[str, Any]] = []
         self.candidates: list[dict[str, Any]] = []
-        self.index = {}
-        self.trees = {}
-        self.included = set()
+        self.index: dict[str, dict[str, Any]] = {}
+        self.trees: dict[str, ast.Module] = {}
+        self.included: set[tuple[str, int, int]] = set()
         self.used = 0
         for path, content in self.source.items():
             if not path.endswith(".py"):
@@ -169,7 +216,9 @@ class FocusedContext:
                 self.trees[path], self.index[path] = symbol_index(content)
             except (SyntaxError, ValueError, RecursionError):
                 self.notes.append(f"Cannot analyze Python syntax: {path}")
-        # Include complete changed functions before dependencies or neighboring tests.
+        # Rank changed symbols by behavioral risk before applying candidate limit.
+        ranked_targets: list[tuple[int, int, str, str, Any, list[int]]] = []
+        order = 0
         for file in files:
             path = file["filename"]
             symbols = self.index.get(path, {})
@@ -183,13 +232,23 @@ class FocusedContext:
                     name, node = min(enclosing, key=lambda item: bounds(item[1])[1] - bounds(item[1])[0])
                     targets[name] = node
             for name, node in targets.items():
-                if len(self.candidates) >= MAX_CANDIDATES:
+                start, end = bounds(node)
+                symbol_lines = sorted(changed & set(range(start, end + 1)))
+                risk = _candidate_risk_score(name, node, symbol_lines, description)
+                ranked_targets.append((-risk, order, path, name, node, symbol_lines))
+                order += 1
+        ranked_targets.sort(key=lambda item: (item[0], item[1]))
+        deferred_reported = False
+        for _, _, path, name, node, symbol_lines in ranked_targets:
+            if len(self.candidates) >= MAX_CANDIDATES:
+                if not deferred_reported:
                     self.notes.append("Additional changed symbols deferred by candidate limit")
-                    break
-                if self.add(path, name):
-                    start, end = bounds(node)
-                    self.candidates.append({"path": path, "symbol": name, "start_line": start,
-                                            "end_line": end, "changed_lines": sorted(changed & set(range(start, end + 1)))})
+                    deferred_reported = True
+                break
+            if self.add(path, name):
+                start, end = bounds(node)
+                self.candidates.append({"path": path, "symbol": name, "start_line": start,
+                                        "end_line": end, "changed_lines": symbol_lines})
         for candidate in self.candidates:
             self.related(candidate["path"], candidate["symbol"])
         self.module_imports()

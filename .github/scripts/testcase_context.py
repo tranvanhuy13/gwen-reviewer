@@ -123,32 +123,56 @@ def get_source_context(pr_info, files, headers, deadline, project=None) -> Sourc
     candidates = [f["filename"] for f in files if f.get("filename", "").endswith(".py")
                   and f.get("status") != "removed"]
     stems = {PurePosixPath(path).stem for path in candidates}
+    discovered_test_stems: set[str] = set()
     # Discover related tests by module name, rather than reading an arbitrary sample.
     try:
         listing = read(project["test_root"])
         if isinstance(listing, list):
-            candidates += [item["path"] for item in listing[:30]
-                           if item.get("type") == "file" and any(
-                               item.get("name") in (f"test_{stem}.py", f"{stem}_test.py") for stem in stems)]
+            for item in listing[:30]:
+                name = item.get("name", "")
+                if item.get("type") == "file":
+                    for stem in stems:
+                        if name in (f"test_{stem}.py", f"{stem}_test.py"):
+                            candidates.append(item["path"])
+                            discovered_test_stems.add(stem)
+                            break
             if any(item.get("name") == "conftest.py" for item in listing[:30]):
                 candidates.append(project["test_root"] + "/conftest.py")
     except (requests.RequestException, ValueError, TimeoutError):
         result["notes"].append(f"{project['test_root']}/ listing unavailable; test conventions may be incomplete")
-    # Conventional neighboring tests plus explicitly referenced local documentation.
-    for path in list(candidates):
-        if path.endswith(".py") and not PurePosixPath(path).name.startswith("test_"):
-            candidates.append(str(PurePosixPath(path).with_name(f"test_{PurePosixPath(path).stem}.py")))
+    # Queue explicitly referenced local documentation ahead of speculative neighbor tests.
     description = (pr_info.get("body") or "")[:12_000]
     candidates += [match[1] for match in re.finditer(r"`([\w./-]+\.md)`", description) if safe_path(match[1])][:3]
+    speculative_tests: list[str] = []
+    for path in list(candidates):
+        if path.endswith(".py") and not PurePosixPath(path).name.startswith("test_"):
+            stem = PurePosixPath(path).stem
+            if stem not in discovered_test_stems:
+                speculative_tests.append(str(PurePosixPath(path).with_name(f"test_{stem}.py")))
+    speculative_set = set(speculative_tests)
+    queue = list(candidates)
+    speculative_queued = False
     used = 0
     seen: set[str] = set()
-    for path in candidates:
-        if len(seen) >= MAX_FILES or used >= MAX_SOURCE_CHARS or time.monotonic() >= stop:
+    counted_attempts = 0
+    max_attempts = MAX_FILES * 2
+    index = 0
+    while True:
+        if index >= len(queue):
+            if not speculative_queued and speculative_tests:
+                queue.extend(speculative_tests)
+                speculative_queued = True
+                continue
+            break
+        path = queue[index]
+        index += 1
+        if counted_attempts >= MAX_FILES or len(seen) >= max_attempts or used >= MAX_SOURCE_CHARS or time.monotonic() >= stop:
             result["notes"].append("Source context truncated by file, size or time limit")
             break
         if path in seen or not safe_path(path):
             continue
         seen.add(path)
+        is_speculative = path in speculative_set
         try:
             item = read(path)
             if (not isinstance(item, dict) or item.get("type") != "file"
@@ -161,9 +185,12 @@ def get_source_context(pr_info, files, headers, deadline, project=None) -> Sourc
             content = raw.decode("utf-8-sig")
             if len(content) > MAX_SOURCE_CHARS - used:
                 result["notes"].append(f"Skipped oversized context: {path}")
+                if not is_speculative:
+                    counted_attempts += 1
                 continue
             result["files"][path] = content
             used += len(content)
+            counted_attempts += 1
             # Fetch direct local imports, never an unbounded import closure.
             if path.endswith(".py"):
                 try:
@@ -188,7 +215,9 @@ def get_source_context(pr_info, files, headers, deadline, project=None) -> Sourc
                                 parent = parent.parent
                             dependency = str(parent / (module.replace(".", "/") + ".py"))
                             if safe_path(dependency):
-                                candidates.append(dependency)
+                                queue.append(dependency)
         except (requests.RequestException, ValueError, KeyError, UnicodeError, TimeoutError):
-            result["notes"].append(f"Source unavailable: {path}")
+            if not is_speculative:
+                counted_attempts += 1
+                result["notes"].append(f"Source unavailable: {path}")
     return result

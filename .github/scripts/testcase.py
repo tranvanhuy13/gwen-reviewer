@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
 import requests
@@ -14,9 +15,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from review import (
     MODEL_PRIORITY, REVIEW_BUDGET_SECONDS, DailyQuotaExceeded,
     ModelUnavailable, ReviewBudgetExceeded, IncompleteModelResponse, call_gemini_json,
-    get_pr_files, get_pr_info, github_headers, request_timeout,
+    get_pr_files, get_pr_info, github_headers, request_timeout, review_thinking_config,
 )
 from review_context import get_artifact_context
+from review_model_state import ModelState
 from review_progress import ReviewProgress
 from testcase_context import (
     DEFAULT_PROJECT, ProjectConfigurationError, get_project_settings, get_source_context, safe_path,
@@ -95,14 +97,25 @@ def validate_proposals(result, source, description, hunks, *, original_descripti
             if repository_test_path in paths or repository_test_path in source:
                 raise ValueError("Đường dẫn test bị trùng hoặc đã tồn tại")
             tree = ast.parse(test.test_code)
-            modules = {path[:-3].replace("/", ".").removesuffix(".__init__")
-                       for path in source if path.endswith(".py")}
+            source_root = project.get("source_root", ".")
+            root_prefix = "" if source_root == "." else source_root.rstrip("/") + "/"
+            modules: set[str] = set()
+            for path in source:
+                if not path.endswith(".py"):
+                    continue
+                modules.add(path[:-3].replace("/", ".").removesuffix(".__init__"))
+                if root_prefix and path.startswith(root_prefix):
+                    rel = path[len(root_prefix):]
+                    modules.add(rel[:-3].replace("/", ".").removesuffix(".__init__"))
             imports: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     imports.update(alias.name for alias in node.names)
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imports.add(node.module)
+                    for alias in node.names:
+                        if alias.name and alias.name != "*":
+                            imports.add(f"{node.module}.{alias.name}")
             if not any(module == name or module.endswith("." + name)
                        for module in modules for name in imports):
                 raise ValueError("Không đối chiếu được import với source Python đã đọc")
@@ -241,9 +254,12 @@ def testcase_failure(exc, model):
 def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, usage=None):
     if usage is None:
         usage = {"calls": [], "model_calls": 0}
-    pr = get_pr_info(repo, number, headers, deadline)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pr_future = pool.submit(get_pr_info, repo, number, headers, deadline)
+        files_future = pool.submit(get_pr_files, repo, number, headers, deadline)
+        pr = pr_future.result()
+        files = files_future.result()
     sha = pr["head"]["sha"]
-    files = get_pr_files(repo, number, headers, deadline)
     progress.phase("Đang chuẩn hóa CI và chọn thay đổi Python cần testcase.")
     artifacts = get_artifact_context(repo, pr, headers)
     ci = compact_ci(artifacts, sha, (pr["head"].get("repo") or {}).get("full_name", ""))
@@ -254,12 +270,12 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
     usage["excluded_static_lines"] = excluded
     context_files = eligible + [file for file in files if is_test(file.get("filename", ""))]
     source = get_source_context(pr, context_files, headers, deadline - 20, project) if eligible else {"files": {}, "notes": []}
-    focus = FocusedContext(source, eligible, ci)
+    original_description = pr.get("body") or ""
+    focus = FocusedContext(source, eligible, ci, description=original_description)
     usage["candidate_count"] = len(focus.candidates)
     usage["loaded_source_chars"] = sum(map(len, source["files"].values()))
     usage["raw_ci_chars"] = len(json.dumps(artifacts, ensure_ascii=False))
     usage["compact_ci_chars"] = len(json.dumps(focus.ci, ensure_ascii=False))
-    original_description = pr.get("body") or ""
     description = focused_description(original_description, focus.candidates)
     if description != original_description:
         focus.notes.append("PR description reduced to complete relevant paragraphs; some requirements may be omitted")
@@ -269,14 +285,20 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
     if focus.candidates:
         if model not in MODEL_PRIORITY:
             raise ProjectConfigurationError("Unsupported GEMINI_TESTCASE_MODEL")
+        state = ModelState(api_key, deadline)
         candidates = iter((model,) + tuple(item for item in TESTCASE_MODEL_PRIORITY if item != model))
         candidate: str | None = next(candidates)
         enriched = False
         received = False
         last_error = None
+        skipped_cooldown = False
         while candidate is not None and usage["model_calls"] < MAX_MODEL_CALLS:
             if request_timeout(deadline - 20, REVIEW_BUDGET_SECONDS) < 5:
                 raise ReviewBudgetExceeded()
+            if not enriched and not state.acquire(candidate):
+                skipped_cooldown = True
+                candidate = next(candidates, None)
+                continue
             payload = focus.payload(sha, pr.get("title") or "", description)
             payload["project_paths"] = project
             prompt = json.dumps(payload, ensure_ascii=False)
@@ -287,9 +309,12 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
             used_model = candidate
             received = False
             try:
+                thinking_config = review_thinking_config(candidate)
                 result = call_gemini_json(api_key, prompt,
                                           SYSTEM_PROMPT, TestcaseResult, candidate, deadline - 20,
-                                          usage=usage, attempts=1, timeout_ms=TESTCASE_TIMEOUT_MS)
+                                          usage=usage, attempts=1, timeout_ms=TESTCASE_TIMEOUT_MS,
+                                          thinking_config=thinking_config)
+                state.success(candidate)
                 used_model = candidate
                 received = True
                 if (not result.tests and result.context_requests and not enriched
@@ -302,9 +327,11 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
                     result.limitations.append("Context được yêu cầu chưa có hoặc đã hết lượt bổ sung; không đoán test.")
                 break
             except DailyQuotaExceeded:
+                state.failure(candidate, "daily_quota")
                 last_error = ModelUnavailable(candidate, "daily_quota_exhausted", 429)
                 candidate = next(candidates, None)
             except ModelUnavailable as exc:
+                state.failure(candidate, exc.reason)
                 last_error = exc
                 if exc.reason == "timeout" or exc.http_status in (429, 500, 502, 503, 504, 404):
                     candidate = next(candidates, None)
@@ -314,11 +341,16 @@ def _run(repo, number, headers, api_key, model, comment_id, progress, deadline, 
                         time.sleep(delay)
                 else:
                     raise
+            except Exception:
+                state.release(candidate)
+                raise
             if candidate is None:
                 break
         else:
             result.limitations.append("Đã dùng hết ngân sách lượt gọi model, gồm cả fallback/bổ sung context.")
         if not received:
+            if last_error is None and skipped_cooldown:
+                raise ModelUnavailable(used_model, "models_cooling_down")
             raise last_error or ModelUnavailable(used_model, "no_response")
         hunks: dict[str, list[set[int]]] = {}
         for item in focus.candidates:
