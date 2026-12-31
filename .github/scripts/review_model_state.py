@@ -45,14 +45,14 @@ return 1
 
 
 class ModelState:
-    def __init__(self, api_key: str, deadline: float):
+    def __init__(self, api_key: str, deadline: float, *, namespace: str | None = None):
         self.url = os.getenv('UPSTASH_REDIS_REST_URL', '').rstrip('/')
         self.token = os.getenv('UPSTASH_REDIS_REST_TOKEN', '')
-        namespace = os.getenv('REVIEW_MODEL_STATE_NAMESPACE', 'gwen-review')
-        namespace += ':' + os.getenv('VERCEL_ENV', 'local')
+        resolved_namespace = namespace or os.getenv('REVIEW_MODEL_STATE_NAMESPACE', 'gwen-review')
+        resolved_namespace += ':' + os.getenv('VERCEL_ENV', 'local')
         # Never persist credentials; separate deployments/projects via namespace.
         scope = hashlib.sha256(api_key.encode()).hexdigest()[:24]
-        self.prefix = f'{namespace}:{scope}:'
+        self.prefix = f'{resolved_namespace}:{scope}:'
         self.deadline = deadline
         self.owners: dict[str, str] = {}
         self.enabled = self.url.startswith('https://') and bool(self.token)

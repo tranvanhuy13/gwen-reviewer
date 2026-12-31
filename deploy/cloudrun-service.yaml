@@ -30,6 +30,8 @@ spec:
               value: gemini-4-hydrogen
             - name: REVIEW_TOTAL_SECONDS
               value: "1260"
+            - name: TESTCASE_TOTAL_SECONDS
+              value: "480"
             - name: GWEN_JOB_MAX_CONCURRENCY
               value: "2"
             # Configure secrets via Cloud Run Secret Manager bindings:
@@ -37,7 +39,8 @@ spec:
             # GITHUB_APP_PRIVATE_KEY, ALLOWED_USERS,
             # UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN,
             # QSTASH_TOKEN, QSTASH_WORKER_URL, QSTASH_FAILURE_CALLBACK_URL,
-            # QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY
+            # QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY,
+            # GWEN_SANDBOX_URL, GWEN_SANDBOX_TOKEN (optional Phase 2 execution plane)
           startupProbe:
             httpGet:
               path: /health
