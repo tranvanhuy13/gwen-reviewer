@@ -278,6 +278,21 @@ class BoundedRepairAndExecutionPlaneTests(unittest.TestCase):
             "patch": "@@ -1,4 +1,2 @@\n def paginate(items, page_size):\n-    if page_size <= 0:\n-        raise ValueError\n     return len(items) // page_size",
         }]
 
+    def test_model_priority_explicitly_includes_gemini_4_hydrogen_within_call_budget(self):
+        self.assertEqual(
+            tc.TESTCASE_MODEL_PRIORITY,
+            (
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+            ),
+        )
+        self.assertLess(tc.TESTCASE_MODEL_PRIORITY.index("gemini-4-hydrogen"), tc.MAX_MODEL_CALLS)
+        self.assertEqual(tc.testcase_timeout_ms("gemini-4-hydrogen"), 90_000)
+        self.assertEqual(tc.testcase_timeout_ms("gemini-3.8-flash"), 45_000)
+
     def test_technical_repair_succeeds_when_contract_stays_locked(self):
         broken_import = _sample_proposal(
             test_code="import pytest\nfrom wrong_mod import paginate\ndef test_zero():\n    with pytest.raises(ValueError):\n        paginate([1], 0)\n",

@@ -56,18 +56,20 @@ from testcase_selection import (
 
 logger = logging.getLogger(__name__)
 MAX_MODEL_CALLS = 3
-DEFAULT_TESTCASE_MODEL = "gemini-3.6-flash"
+DEFAULT_TESTCASE_MODEL = "gemini-3.8-flash"
 TESTCASE_MODEL_PRIORITY = (
-    DEFAULT_TESTCASE_MODEL,
     "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-) + tuple(
-    model
-    for model in MODEL_PRIORITY
-    if model not in {DEFAULT_TESTCASE_MODEL, "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}
 )
 TESTCASE_TIMEOUT_MS = 45_000
+TESTCASE_HYDROGEN_TIMEOUT_MS = 90_000
+
+
+def testcase_timeout_ms(model: str) -> int:
+    return TESTCASE_HYDROGEN_TIMEOUT_MS if model == "gemini-4-hydrogen" else TESTCASE_TIMEOUT_MS
 MIN_CONTRACT_NON_WS_CHARS = 12
 FORBIDDEN_TEST_IMPORTS = frozenset({"subprocess", "socket", "ctypes", "multiprocessing"})
 FORBIDDEN_TEST_CALLS = frozenset({"eval", "exec", "__import__"})
@@ -748,7 +750,7 @@ def _run(
                 thinking_config = review_thinking_config(candidate, prompt_chars=len(prompt))
                 result = call_gemini_json(
                     api_key, prompt, SYSTEM_PROMPT, TestcaseResult, candidate, deadline - 20,
-                    usage=usage, attempts=1, temperature=0, timeout_ms=TESTCASE_TIMEOUT_MS,
+                    usage=usage, attempts=1, temperature=0, timeout_ms=testcase_timeout_ms(candidate),
                     thinking_config=thinking_config,
                 )
                 state.success(candidate)
@@ -817,7 +819,7 @@ def _run(
                 thinking_config = review_thinking_config(used_model, prompt_chars=len(repair_prompt))
                 repaired_raw = call_gemini_json(
                     api_key, repair_prompt, REPAIR_SYSTEM_PROMPT, TestcaseResult, used_model, deadline - 20,
-                    usage=usage, attempts=1, temperature=0, timeout_ms=TESTCASE_TIMEOUT_MS,
+                    usage=usage, attempts=1, temperature=0, timeout_ms=testcase_timeout_ms(used_model),
                     thinking_config=thinking_config,
                 )
                 locked = _enforce_contract_lock(repaired_raw, [item["proposal"] for item in repairable])
@@ -889,7 +891,7 @@ def _run(
                         thinking_config = review_thinking_config(used_model, prompt_chars=len(repair_prompt))
                         repaired_raw = call_gemini_json(
                             api_key, repair_prompt, REPAIR_SYSTEM_PROMPT, TestcaseResult, used_model, deadline - 20,
-                            usage=usage, attempts=1, temperature=0, timeout_ms=TESTCASE_TIMEOUT_MS,
+                            usage=usage, attempts=1, temperature=0, timeout_ms=testcase_timeout_ms(used_model),
                             thinking_config=thinking_config,
                         )
                         locked = _enforce_contract_lock(repaired_raw, [prop])
