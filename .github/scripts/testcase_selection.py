@@ -1,4 +1,4 @@
-"""Deterministic CI normalization and whole-symbol context selection; no model calls."""
+"""Deterministic CI normalization, review-linked ranking, and whole-symbol context selection."""
 
 import ast
 import json
@@ -6,9 +6,11 @@ import re
 from pathlib import PurePosixPath
 from typing import Any
 
-from testcase_context import safe_path
+from testcase_context import DOC_SUFFIXES, safe_path
 
 MAX_CONTEXT_CHARS = 24_000
+MAX_DOC_CHARS = 4_000
+MAX_DIFF_HUNK_CHARS = 1_500
 MAX_CANDIDATES = 3
 MAX_CATALOG = 40
 STATIC_TOOLS = {"ruff", "mypy", "pyright"}
@@ -57,6 +59,68 @@ def affected_lines(patch):
     if hunk_has_delete and last_context is not None and last_context >= 1:
         anchors.add(last_context)
     return anchors
+
+
+def symbol_diff_hunk(patch: str | None, start: int, end: int, limit: int = MAX_DIFF_HUNK_CHARS) -> tuple[str, bool]:
+    """Extract unified diff hunks overlapping [start, end], preserving deleted (-) lines."""
+    if not patch:
+        return "", False
+    selected_hunks: list[str] = []
+    has_deletions = False
+    current_lines: list[str] = []
+    current_right_lines: set[int] = set()
+    current_has_del = False
+    right_line: int | None = None
+
+    def flush() -> None:
+        nonlocal has_deletions
+        if current_lines and any(start <= line <= end for line in current_right_lines):
+            selected_hunks.append("\n".join(current_lines))
+            if current_has_del:
+                has_deletions = True
+
+    for raw in patch.splitlines():
+        match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+        if match:
+            flush()
+            current_lines = [raw]
+            current_right_lines = set()
+            current_has_del = False
+            right_line = int(match[1])
+        elif right_line is not None:
+            current_lines.append(raw)
+            if raw.startswith("+"):
+                current_right_lines.add(right_line)
+                right_line += 1
+            elif raw.startswith("-"):
+                current_has_del = True
+                if right_line >= 1:
+                    current_right_lines.add(right_line)
+            elif not raw.startswith("\\"):
+                current_right_lines.add(right_line)
+                right_line += 1
+    flush()
+    if not selected_hunks:
+        return "", False
+    text = "\n".join(selected_hunks)
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "\n... [diff truncated]"
+    return text, has_deletions
+
+
+def extract_docstrings(content: str) -> list[str]:
+    """Extract module, class, and function docstrings as independent contract text."""
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    docs: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            doc = ast.get_docstring(node, clean=False)
+            if doc and doc.strip():
+                docs.append(doc.strip())
+    return docs
 
 
 def compact_ci(artifacts, sha, repository):
@@ -141,6 +205,10 @@ def is_test(path):
     return name.startswith("test_") or name.endswith("_test.py") or name in {"tests.py", "conftest.py"}
 
 
+def is_doc(path: str) -> bool:
+    return path.lower().endswith(DOC_SUFFIXES)
+
+
 def focused_description(description, candidates, budget=4000):
     """Keep complete relevant paragraphs and the PR summary, never partial contracts."""
     paragraphs = description.split("\n\n")
@@ -186,9 +254,41 @@ RISK_AST_NODES = (
 )
 
 
-def _candidate_risk_score(name: str, node: ast.AST, changed_lines: list[int], description: str) -> int:
+def _matches_target_hint(path: str, name: str, target_hint: str | None) -> bool:
+    if not target_hint:
+        return False
+    hint = target_hint.strip().strip("`'\"").replace("\\", "/")
+    if not hint:
+        return False
+    short_name = name.split(".")[-1]
+    return (
+        path == hint
+        or path.endswith("/" + hint)
+        or PurePosixPath(path).name == hint
+        or name == hint
+        or short_name == hint
+    )
+
+
+def _candidate_risk_score(
+    path: str,
+    name: str,
+    node: ast.AST,
+    changed_lines: list[int],
+    description: str,
+    *,
+    has_deletions: bool = False,
+    has_review_blocker: bool = False,
+    matches_target: bool = False,
+) -> int:
     short_name = name.split(".")[-1]
     score = min(len(changed_lines), 5)
+    if matches_target:
+        score += 100
+    if has_review_blocker:
+        score += 50
+    if has_deletions:
+        score += 6
     if description and short_name in description:
         score += 4
     complexity = sum(1 for child in ast.walk(node) if isinstance(child, RISK_AST_NODES))
@@ -199,11 +299,25 @@ def _candidate_risk_score(name: str, node: ast.AST, changed_lines: list[int], de
 
 
 class FocusedContext:
-    def __init__(self, source, files, ci, budget=MAX_CONTEXT_CHARS, *, description: str = ""):
-        self.source = source["files"]
-        self.notes = list(source["notes"])
+    def __init__(
+        self,
+        source,
+        files,
+        ci,
+        budget=MAX_CONTEXT_CHARS,
+        *,
+        description: str = "",
+        review_blockers: list[dict[str, Any]] | None = None,
+        target_hint: str | None = None,
+    ):
+        self.source: dict[str, str] = source["files"]
+        self.base_source: dict[str, str] = dict(source.get("base_files") or {})
+        self.notes: list[str] = list(source["notes"])
         self.budget = budget
+        self.review_blockers = list(review_blockers or [])
+        self.target_hint = target_hint
         self.fragments: list[dict[str, Any]] = []
+        self.doc_fragments: list[dict[str, Any]] = []
         self.candidates: list[dict[str, Any]] = []
         self.index: dict[str, dict[str, Any]] = {}
         self.trees: dict[str, ast.Module] = {}
@@ -216,13 +330,22 @@ class FocusedContext:
                 self.trees[path], self.index[path] = symbol_index(content)
             except (SyntaxError, ValueError, RecursionError):
                 self.notes.append(f"Cannot analyze Python syntax: {path}")
-        # Rank changed symbols by behavioral risk before applying candidate limit.
-        ranked_targets: list[tuple[int, int, str, str, Any, list[int]]] = []
+
+        blockers_by_path: dict[str, list[dict[str, Any]]] = {}
+        for blocker in self.review_blockers:
+            b_path = blocker.get("path")
+            if isinstance(b_path, str):
+                blockers_by_path.setdefault(b_path, []).append(blocker)
+
+        # Rank changed symbols by user target, Gwen BLOCKER linkage, deletion/regression risk, and AST complexity.
+        ranked_targets: list[tuple[int, int, str, str, Any, list[int], str, list[str]]] = []
         order = 0
         for file in files:
             path = file["filename"]
             symbols = self.index.get(path, {})
             changed = set(file["testcase_lines"])
+            patch = file.get("patch")
+            path_blockers = blockers_by_path.get(path, [])
             targets = {}
             for line in sorted(changed):
                 enclosing = [(name, node) for name, node in symbols.items()
@@ -234,12 +357,24 @@ class FocusedContext:
             for name, node in targets.items():
                 start, end = bounds(node)
                 symbol_lines = sorted(changed & set(range(start, end + 1)))
-                risk = _candidate_risk_score(name, node, symbol_lines, description)
-                ranked_targets.append((-risk, order, path, name, node, symbol_lines))
+                diff_hunk, has_deletions = symbol_diff_hunk(patch, start, end)
+                matched_blockers = [
+                    str(b.get("summary", "")) for b in path_blockers
+                    if isinstance(b.get("line"), int) and start <= b["line"] <= end
+                ]
+                matches_target = _matches_target_hint(path, name, target_hint)
+                risk = _candidate_risk_score(
+                    path, name, node, symbol_lines, description,
+                    has_deletions=has_deletions,
+                    has_review_blocker=bool(matched_blockers),
+                    matches_target=matches_target,
+                )
+                ranked_targets.append((-risk, order, path, name, node, symbol_lines, diff_hunk, matched_blockers))
                 order += 1
+
         ranked_targets.sort(key=lambda item: (item[0], item[1]))
         deferred_reported = False
-        for _, _, path, name, node, symbol_lines in ranked_targets:
+        for _, _, path, name, node, symbol_lines, diff_hunk, matched_blockers in ranked_targets:
             if len(self.candidates) >= MAX_CANDIDATES:
                 if not deferred_reported:
                     self.notes.append("Additional changed symbols deferred by candidate limit")
@@ -247,13 +382,41 @@ class FocusedContext:
                 break
             if self.add(path, name):
                 start, end = bounds(node)
-                self.candidates.append({"path": path, "symbol": name, "start_line": start,
-                                        "end_line": end, "changed_lines": symbol_lines})
+                candidate_entry: dict[str, Any] = {
+                    "path": path,
+                    "symbol": name,
+                    "start_line": start,
+                    "end_line": end,
+                    "changed_lines": symbol_lines,
+                }
+                if diff_hunk:
+                    candidate_entry["diff_hunk"] = diff_hunk
+                if matched_blockers:
+                    candidate_entry["review_blockers"] = matched_blockers[:2]
+                self.candidates.append(candidate_entry)
+
         for candidate in self.candidates:
             self.related(candidate["path"], candidate["symbol"])
         self.module_imports()
+        self._collect_doc_fragments()
         self.ci = {**ci, "findings": [item for item in ci["findings"]
                                     if any(item["path"] == c["path"] for c in self.candidates)]}
+
+    def _collect_doc_fragments(self) -> None:
+        used_doc_chars = 0
+        for path, content in self.source.items():
+            if not is_doc(path):
+                continue
+            remaining = MAX_DOC_CHARS - used_doc_chars
+            if remaining < 100:
+                break
+            excerpt = content[:remaining]
+            if len(content) > remaining:
+                cut = excerpt.rfind("\n\n")
+                if cut > remaining // 2:
+                    excerpt = excerpt[:cut]
+            self.doc_fragments.append({"path": path, "text": excerpt})
+            used_doc_chars += len(excerpt)
 
     def add_range(self, path, start, end, symbol):
         key = (path, start, end)
@@ -398,10 +561,58 @@ class FocusedContext:
         for fragment in self.fragments:
             path = fragment["path"]
             result.setdefault(path, []).append(fragment["text"])
+        for doc in self.doc_fragments:
+            result.setdefault(doc["path"], []).append(doc["text"])
         return result
 
+    def independent_contracts(self) -> dict[str, list[str]]:
+        """Build independent contract corpus: docs, existing tests, and docstrings (never head code bodies)."""
+        corpus: dict[str, list[str]] = {}
+        for doc in self.doc_fragments:
+            corpus.setdefault(doc["path"], []).append(doc["text"])
+        for path, content in self.base_source.items():
+            if is_test(path):
+                corpus.setdefault(path, []).append(content)
+            elif path.endswith(".py"):
+                docs = extract_docstrings(content)
+                if docs:
+                    corpus.setdefault(path, []).extend(docs)
+        for fragment in self.fragments:
+            path = fragment["path"]
+            if is_test(path):
+                corpus.setdefault(path, []).append(fragment["text"])
+            elif path.endswith(".py"):
+                # Allow explicit docstrings on Python symbols as contracts, never arbitrary code statements.
+                docs = extract_docstrings(fragment["text"])
+                if docs:
+                    corpus.setdefault(path, []).extend(docs)
+        return corpus
+
     def payload(self, sha, title, description):
-        return {"head_sha": sha, "pr_title": title[:1000], "pr_description": description,
-                "candidates": self.candidates, "source_context": {"fragments": self.fragments},
-                "ci_context": self.ci, "available_context": self.catalog(),
-                "notes": self.notes[:12]}
+        body: dict[str, Any] = {
+            "head_sha": sha,
+            "pr_title": title[:1000],
+            "pr_description": description,
+            "candidates": self.candidates,
+            "source_context": {"fragments": self.fragments},
+            "ci_context": self.ci,
+            "available_context": self.catalog(),
+            "notes": self.notes[:12],
+        }
+        if self.doc_fragments:
+            body["contract_docs"] = self.doc_fragments
+        if self.base_source:
+            base_contracts: list[dict[str, Any]] = []
+            used_chars = 0
+            for path, content in self.base_source.items():
+                if is_test(path):
+                    snippet = content[:1500]
+                else:
+                    docs = extract_docstrings(content)
+                    snippet = "\n\n".join(docs)[:1500] if docs else ""
+                if snippet and used_chars + len(snippet) <= 3_000:
+                    base_contracts.append({"path": path, "kind": "base_test" if is_test(path) else "base_docstring", "text": snippet})
+                    used_chars += len(snippet)
+            if base_contracts:
+                body["base_contracts"] = base_contracts
+        return body

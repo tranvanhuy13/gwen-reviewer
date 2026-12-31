@@ -24,7 +24,8 @@ from review import (
     CostGuardError, DEFAULT_GEMINI_MODEL, REVIEW_BUDGET_SECONDS, github_headers,
     post_status_comment, review_total_seconds, run_pr_review,
 )
-from testcase import DEFAULT_TESTCASE_MODEL, run_pr_testcase
+from testcase import DEFAULT_TESTCASE_MODEL, run_pr_testcase, testcase_total_seconds
+from testcase_context import safe_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("gemini-pr-reviewer-app")
@@ -37,7 +38,23 @@ REVIEW_COMMAND = re.compile(
 TESTCASE_COMMAND = re.compile(
     r"(?<![\w@-])@(?:gwen|gw)[ \t]+(?:testcase|test|tc)(?![\w-])", re.IGNORECASE,
 )
+TESTCASE_TARGET_TOKEN = re.compile(
+    r"^[ \t]+`?([A-Za-z0-9_./-]+\.py(?::[A-Za-z_][A-Za-z0-9_.]*)?)`?(?=$|[\s,.;:!?)])"
+)
 BOT_MENTION = re.compile(r"(?<![\w@-])@(?:gwen|gw)(?![\w-])", re.IGNORECASE)
+
+
+def _extract_testcase_target(comment_body: str, match: re.Match[str]) -> str | None:
+    """Extract an optional safe Python path[:symbol] target on the same line as @gw tc."""
+    tail = comment_body[match.end():].splitlines()[0] if comment_body[match.end():] else ""
+    found = TESTCASE_TARGET_TOKEN.match(tail)
+    if not found:
+        return None
+    token = found.group(1)
+    path_part = token.split(":", 1)[0]
+    if not safe_path(path_part):
+        return None
+    return token
 INVALID_COMMAND_HELP = (
     "Không tìm thấy lệnh hợp lệ. Hãy dùng một trong các lệnh sau trên cùng dòng:\n\n"
     "- Review code: `@gw review` hoặc `@gw rv`.\n"
@@ -198,7 +215,7 @@ def health() -> dict[str, str]:
     return {"status": "ok", "model": GEMINI_MODEL}
 
 
-def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=None):
+def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=None, target_hint=None):
     token = None
     try:
         api_key = os.environ.get("GEMINI_API_KEY", "")
@@ -211,7 +228,13 @@ def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=No
         _react_to_mention(repo, request_comment_id, token)
         if not api_key:
             raise ValueError("Thiếu GEMINI_API_KEY")
-        run_pr_testcase(repo, pr_number, token, api_key, GEMINI_TESTCASE_MODEL, request_comment_id)
+        if target_hint:
+            run_pr_testcase(
+                repo, pr_number, token, api_key, GEMINI_TESTCASE_MODEL, request_comment_id,
+                target_hint=target_hint,
+            )
+        else:
+            run_pr_testcase(repo, pr_number, token, api_key, GEMINI_TESTCASE_MODEL, request_comment_id)
     except RetryableWorkerError:
         raise
     except Exception:
@@ -265,7 +288,7 @@ def _handle_admission_notice(repo, pr_number, installation_id, comment_id, task,
         logger.exception("Không thể báo trạng thái điều phối cho %s#%s", repo, pr_number)
 
 
-def _run_admitted_job(handler, admission, repo, pr_number, installation_id, comment_id, task):
+def _run_admitted_job(handler, admission, repo, pr_number, installation_id, comment_id, task, target_hint=None):
     should_release = True
     try:
         try:
@@ -274,7 +297,10 @@ def _run_admitted_job(handler, admission, repo, pr_number, installation_id, comm
             logger.warning("Không xác nhận được suất xử lý cho %s#%s", repo, pr_number)
             ready = False
         if ready:
-            handler(repo, pr_number, installation_id, comment_id)
+            if task == 'testcase' and target_hint:
+                handler(repo, pr_number, installation_id, comment_id, target_hint=target_hint)
+            else:
+                handler(repo, pr_number, installation_id, comment_id)
         else:
             _handle_admission_notice(repo, pr_number, installation_id, comment_id, task, 'expired')
     except RetryableWorkerError:
@@ -339,11 +365,10 @@ async def webhook(
     task = ('testcase' if testcase_match and (
         not review_match or testcase_match.start() < review_match.start()
     ) else 'review')
+    target_hint = _extract_testcase_target(comment_body, testcase_match) if task == 'testcase' and testcase_match else None
     handler = _handle_testcase_job if task == 'testcase' else _handle_review_job
-    admission = JobAdmission(
-        repo, int(pr_number), task, comment_id,
-        REVIEW_BUDGET_SECONDS if task == 'testcase' else review_total_seconds(),
-    )
+    budget = testcase_total_seconds() if task == 'testcase' else review_total_seconds()
+    admission = JobAdmission(repo, int(pr_number), task, comment_id, budget)
     try:
         decision = await run_in_threadpool(admission.admit)
     except AdmissionUnavailable:
@@ -367,7 +392,6 @@ async def webhook(
     if decision.status in ('accepted', 'unmanaged'):
         queue = QStashQueue()
         if queue.configured:
-            budget = REVIEW_BUDGET_SECONDS if task == 'testcase' else review_total_seconds()
             job_payload = {
                 "repo": repo,
                 "pr_number": int(pr_number),
@@ -377,6 +401,8 @@ async def webhook(
                 "owner": admission.owner if decision.status == "accepted" else "",
                 "budget": budget,
             }
+            if target_hint:
+                job_payload["target_hint"] = target_hint
             dedup_id = f"{repo.lower()}:{comment_id}:{task}" if comment_id else None
             try:
                 message_id = await run_in_threadpool(
@@ -398,12 +424,23 @@ async def webhook(
                 "pr_number": str(pr_number),
             }
     if decision.status == 'accepted':
-        background_tasks.add_task(
-            _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
-        )
+        if target_hint:
+            background_tasks.add_task(
+                _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id),
+                comment_id, task, target_hint,
+            )
+        else:
+            background_tasks.add_task(
+                _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
+            )
     else:
         # Preserve existing operation when Redis is intentionally not configured.
-        background_tasks.add_task(handler, repo, int(pr_number), int(installation_id), comment_id)
+        if task == 'testcase' and target_hint:
+            background_tasks.add_task(
+                _handle_testcase_job, repo, int(pr_number), int(installation_id), comment_id, target_hint=target_hint,
+            )
+        else:
+            background_tasks.add_task(handler, repo, int(pr_number), int(installation_id), comment_id)
     return {"status": "queued", "repo": repo, "pr_number": str(pr_number)}
 
 
@@ -428,6 +465,8 @@ async def internal_worker(
     task = payload.get("task")
     owner = payload.get("owner") or ""
     budget = payload.get("budget")
+    raw_target = payload.get("target_hint")
+    target_hint = raw_target if isinstance(raw_target, str) and raw_target else None
 
     if not repo or not pr_number or not installation_id or task not in ("review", "testcase"):
         raise HTTPException(status_code=400, detail="Payload worker không hợp lệ")
@@ -439,16 +478,27 @@ async def internal_worker(
             effective_budget = (
                 int(budget)
                 if isinstance(budget, int) and budget > 0
-                else (REVIEW_BUDGET_SECONDS if task == "testcase" else review_total_seconds())
+                else (testcase_total_seconds() if task == "testcase" else review_total_seconds())
             )
             admission = JobAdmission(
                 repo, int(pr_number), task, comment_id, effective_budget, owner=str(owner),
             )
-            await run_in_threadpool(
-                _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
-            )
+            if task == "testcase" and target_hint:
+                await run_in_threadpool(
+                    _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id),
+                    comment_id, task, target_hint,
+                )
+            else:
+                await run_in_threadpool(
+                    _run_admitted_job, handler, admission, repo, int(pr_number), int(installation_id), comment_id, task,
+                )
         else:
-            await run_in_threadpool(handler, repo, int(pr_number), int(installation_id), comment_id)
+            if task == "testcase" and target_hint:
+                await run_in_threadpool(
+                    _handle_testcase_job, repo, int(pr_number), int(installation_id), comment_id, target_hint=target_hint,
+                )
+            else:
+                await run_in_threadpool(handler, repo, int(pr_number), int(installation_id), comment_id)
     except RetryableWorkerError as exc:
         raise HTTPException(
             status_code=503,

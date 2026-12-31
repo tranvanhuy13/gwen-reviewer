@@ -1,6 +1,6 @@
 # Đề xuất: sinh test tái hiện lỗi trong PR
 
-Trạng thái: thiết kế hai giai đoạn. MVP giai đoạn 1 và CI tiền xử lý được triển khai cùng tài liệu này; runner ở giai đoạn 2 vẫn là đề xuất. Xem README để biết hành vi và giới hạn thực tế. Phạm vi ban đầu: Python và pytest hoặc unittest, tối đa 3 finding liên quan lỗi hành vi mỗi yêu cầu.
+Trạng thái: kiến trúc Two-Plane (Control Plane tối ưu + Execution Plane opt-in qua `testcase_runner.py`) đã được triển khai cùng tài liệu này; sandbox bên ngoài (`GWEN_SANDBOX_URL`) là tùy chọn và tự động degrade về trạng thái `proposed` khi chưa cấu hình. Xem README để biết hành vi và giới hạn thực tế. Phạm vi ban đầu: Python và pytest hoặc unittest, tối đa 3 finding liên quan lỗi hành vi mỗi yêu cầu.
 
 ## Mục tiêu
 

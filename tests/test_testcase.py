@@ -232,7 +232,7 @@ class TestcaseIntegrationTests(unittest.TestCase):
         ])
         self.assertEqual(outcome["test_count"], 1)
         self.assertEqual(model.call_args_list[0].args[4], tc.DEFAULT_TESTCASE_MODEL)
-        self.assertEqual(model.call_args_list[1].args[4], "gemini-3.1-flash-lite")
+        self.assertEqual(model.call_args_list[1].args[4], tc.TESTCASE_MODEL_PRIORITY[1])
         for call in model.call_args_list:
             self.assertEqual(call.kwargs["attempts"], 1)
             self.assertEqual(call.kwargs["timeout_ms"], 45_000)

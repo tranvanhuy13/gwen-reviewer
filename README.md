@@ -37,9 +37,13 @@ Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hi�
 
 Gọi `@gw tc` hoặc một alias tương ứng để Gwen phân tích diff Python, đọc source và test hiện có tại đúng head repository/SHA, rồi đề xuất tối đa 3 test dùng pytest hoặc unittest. Lệnh này đăng comment riêng, không tạo Pull Request Review, không approve/request changes và không commit hoặc sửa file trong PR.
 
-Mỗi đề xuất gồm vị trí nghi lỗi, kỳ vọng, đoạn trích nguồn contract từ description/file đã đọc, nội dung test, đường dẫn lưu và lệnh chạy. Gwen kiểm tra schema, cú pháp Python, import khớp source đã đọc và vị trí finding trong diff. Thiếu contract, source hoặc fixture thì nêu giới hạn; không tự đặt yêu cầu để làm code thất bại.
+Mỗi đề xuất gồm vị trí nghi lỗi, `target_symbol`, `input`, kỳ vọng (`expected`), hành vi dự kiến/thực tế, đoạn trích nguồn contract độc lập (PR description, tài liệu `.md`/`.rst`, test cũ hoặc docstring — không trích thân code ở head), nội dung test, đường dẫn lưu và lệnh chạy. Gwen áp dụng **Deep AST Gatekeeper** để kiểm tra schema, cú pháp Python, import khớp source đã đọc, gọi đúng `target_symbol`, cấm sao chép/mock hành vi đích, cấm `assert False`/test rỗng và cấm gọi `subprocess`/`socket`/`os.system`. Thiếu contract độc lập, source hoặc fixture thì nêu giới hạn; không tự đặt yêu cầu để làm code thất bại.
 
-**Test đề xuất — chưa chạy:** bot không thực thi code PR hoặc test mới trên server. Kiểm tra cấu trúc không xác nhận test gọi đúng hành vi, contract đúng hay test sẽ thất bại. Người review cần kiểm tra nội dung rồi chạy trong môi trường phù hợp. Test pass không chứng minh code đúng trong mọi trường hợp.
+Có thể chỉ định tệp/symbol mục tiêu ngay sau lệnh, ví dụ `@gw tc src/pagination.py` hoặc `@gw tc src/pagination.py:paginate`. Khi không chỉ định, Gwen tự động ưu tiên các symbol gắn với nhận xét `BLOCKER` gần nhất của chính Gwen trên cùng `head_sha`, tiếp theo là nhánh có dòng xóa (`-`) và độ phức tạp AST cao.
+
+**Hai chế độ bằng chứng (tự động degrade):**
+- **Chưa bật sandbox (`proposed` — mặc định):** bot không thực thi code PR trên server; comment ghi rõ **Test đề xuất — chưa chạy** để người review kiểm tra trước khi chạy.
+- **Đã bật Execution Plane (`GWEN_SANDBOX_URL` + `GWEN_SANDBOX_TOKEN` + `testcase.python_profile` trong `.gwen.json`):** Control Plane cập nhật ngay bản đề xuất (Progressive Disclosure), sau đó gửi bundle bất biến sang sandbox cô lập ngoài server (không secret, tắt mạng) để chạy ma trận kiểm chứng `H1 → H2 (chống flaky) → B1 (base_sha)` và cập nhật nhãn bằng chứng thật (`reproduced`, `regression`, `not_reproduced`, `inconclusive`, hoặc `stale`).
 
 Loading, liên kết trả lời và thông báo lỗi của `testcase`/`tc`/`test` đều dùng nhãn **testcase**. Khi hoàn tất hoặc gặp lỗi, bot cập nhật chính comment loading thành kết quả cuối, không đăng thêm comment trạng thái testcase. Nếu ban đầu không tạo được loading hoặc comment đã bị xóa (GitHub trả 404), bot mới tạo comment kết quả thay thế. Trạng thái lỗi testcase không phải một review mới và không gửi approve/request changes.
 
@@ -47,15 +51,15 @@ Trước khi đăng kết quả, bot đọc lại head. Nếu PR đã đổi com
 
 Gwen tiền xử lý bằng máy trước khi gọi model: chuẩn hóa CI, loại đúng dòng thêm mới đã có chẩn đoán tĩnh, rồi dùng AST chọn tối đa 3 hàm/method hoặc hằng số thay đổi. Model nhận các symbol nguyên vẹn, import/helper/nơi gọi trực tiếp và test/fixture liên quan; không nhận toàn bộ diff, file hay log CI thô. Một dòng có lỗi CI không khiến cả hàm bị bỏ qua. Nếu không còn candidate phù hợp, bot không gọi model và nêu rõ lý do.
 
-Phần đọc source vẫn có giới hạn 20 file, 100 KB/file, tổng 60.000 ký tự và 25 giây. Bot đọc Python thay đổi, test được sửa trong PR hoặc có tên liên quan module, import cục bộ trực tiếp và tài liệu Markdown được nhắc bằng đường dẫn tương đối trong description; không mặc định đọc mọi test/config/README. Prompt dùng tối đa khoảng 24.000 ký tự cho các fragment source đã serialize; symbol vượt ngân sách được hoãn toàn bộ thay vì cắt giữa hàm. Description được chọn theo đoạn nguyên vẹn liên quan, tối đa 4.000 ký tự.
+Phần đọc source dùng **Git Trees API** (một RTT, tự phát hiện test/conftest ở mọi thư mục con) kết hợp tải song song (giới hạn 20 file, 100 KB/file, tổng 60.000 ký tự và 25 giây). Bot đọc Python thay đổi kèm unified diff hunk (có cả dòng `-` đã xóa), snapshot `base_sha` của test/file sửa đổi để dựng `ContractCorpus` độc lập, test và tài liệu `.md`/`.rst` liên quan, import cục bộ trực tiếp và `BLOCKER` gần nhất của Gwen trên cùng `head_sha`. Prompt dùng tối đa khoảng 24.000 ký tự cho các fragment source đã serialize; symbol vượt ngân sách được hoãn toàn bộ thay vì cắt giữa hàm. Description được chọn theo đoạn nguyên vẹn liên quan, tối đa 4.000 ký tự.
 
-Mặc định các candidate được gộp trong một lượt sinh test. Nếu model trả `tests` rỗng và chỉ rõ `context_requests` trong danh mục symbol đã đọc, bot bổ sung context đúng symbol đó rồi thử thêm một lần. Không đọc URL hoặc file tùy ý theo yêu cầu model, không tự gọi model sửa test bị validation loại. Tổng tối đa 3 lượt gọi cho mỗi yêu cầu testcase, tính chung fallback và lượt bổ sung; mỗi lượt testcase tắt retry SDK và automatic continuation (với SDK hỗ trợ) để tránh tăng số request ngoài ngân sách. Phản hồi `CONTINUATION`/`MAX_TOKENS` được báo chưa hoàn tất, không công bố test dở dang. Luồng review thường giữ retry/fallback hiện có.
+Mặc định các candidate được gộp trong một lượt sinh test với `temperature=0`. Nếu model trả `tests` rỗng và chỉ rõ `context_requests` trong danh mục symbol đã đọc, bot bổ sung context đúng symbol đó rồi thử thêm một lần. Nếu đề xuất đã xác minh được contract độc lập nhưng chỉ vướng lỗi kỹ thuật (import/cú pháp/collection), bot cho phép tối đa **1 lượt sửa kỹ thuật có khóa cứng contract** (`Immutable Contract Lock`: mọi bản sửa làm thay đổi `contract_source`, `contract_excerpt` hoặc `expected` bị loại ngay). Tổng tối đa 3 lượt gọi cho mỗi yêu cầu testcase, tính chung fallback, bổ sung context và sửa kỹ thuật; mỗi lượt testcase tắt retry SDK và automatic continuation (với SDK hỗ trợ). Phản hồi `CONTINUATION`/`MAX_TOKENS` được báo chưa hoàn tất, không công bố test dở dang.
 
-Testcase dùng biến riêng `GEMINI_TESTCASE_MODEL`, mặc định `gemini-3.5-flash-lite`, tiếp theo `gemini-3.1-flash-lite`, rồi các model còn lại trong allowlist. Model cấu hình luôn được thử trước. Mỗi lượt chờ tối đa 45 giây, giảm theo thời gian còn lại của job; vẫn tối đa 3 request, không thử hết danh sách bằng mọi giá. Lỗi timeout, HTTP 429/500/502/503/504 hoặc model không tồn tại cho phép chuyển model, chờ 1–2 giây giữa các lượt lỗi tạm thời; quota ngày và model không tồn tại chuyển ngay. Fallback 429 không đồng nghĩa quota ngày đã hết hay quota của project được tăng. Lỗi xác thực/quyền và lỗi schema không chuyển model.
+Testcase dùng biến riêng `GEMINI_TESTCASE_MODEL`, mặc định `gemini-3.6-flash` (có `thinking_budget` giới hạn), tiếp theo `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, rồi các model còn lại trong allowlist. Model cấu hình luôn được thử trước. Mỗi lượt chờ tối đa 45 giây, giảm theo thời gian còn lại của job (`TESTCASE_TOTAL_SECONDS`, mặc định 210 giây, tối đa 600 giây trên worker dài hạn, chặn ở 270 giây trên Vercel); vẫn tối đa 3 request. Có thể tách namespace cooldown Redis riêng qua `TESTCASE_MODEL_STATE_NAMESPACE`. Lỗi timeout, HTTP 429/500/502/503/504 hoặc model không tồn tại cho phép chuyển model, chờ 1–2 giây giữa các lượt lỗi tạm thời; quota ngày và model không tồn tại chuyển ngay. Lỗi xác thực/quyền và lỗi schema không chuyển model.
 
 Nếu mọi lượt đều thất bại, comment báo model/HTTP/lý do và trạng thái `unavailable`, không báo thiếu contract hoặc thành công với 0 test. Các kết quả `no_candidates`, `no_proposals`, `validation_rejected`, `configuration_error` được phân biệt trong log/outcome. Đổi thứ tự model không bảo đảm provider luôn khả dụng.
 
-Có thể cấu hình thư mục chạy, source và test của testcase bằng các khóa `working_directory`, `source_root`, `test_root` trong mục `testcase` của `.gwen.json` tại gốc repo đích.
+Có thể cấu hình thư mục chạy, source, test và runtime profile khai báo của testcase bằng các khóa `working_directory`, `source_root`, `test_root`, `python_profile` (tùy chọn) trong mục `testcase` của `.gwen.json` tại gốc repo đích.
 
 Các đường dẫn tính từ gốc repository; source/test root phải nằm trong working directory. Mặc định cả source root và working directory là gốc repo, test root là `tests`. Nếu chỉ đặt working directory, hai root mặc định theo thư mục đó. Bot đọc cấu hình đúng head SHA, giới hạn kích thước, chỉ nhận ba khóa đường dẫn, từ chối traversal/URL/lệnh hoặc cấu hình lỗi. Chỉ HTTP 404 mới dùng mặc định; lỗi quyền/mạng không bị coi là không có cấu hình. Import tuyệt đối cục bộ được đọc dưới source root; test liên quan được tìm trong test root. Comment ghi đường dẫn lưu từ gốc repo và thư mục chạy tương ứng. Người dùng chuẩn bị dependencies và đưa source root lên Python import path nếu dự án cần; bot không cài dependencies hoặc chạy code PR. Cấu hình này chỉ áp dụng phần Python, chưa bổ sung sinh test React/TypeScript.
 
@@ -206,7 +210,11 @@ Cấu hình các biến môi trường cho Production/Preview:
 | `REVIEW_MODEL_STATE_NAMESPACE` | Tùy chọn: mặc định `gwen-review`; dùng cùng namespace cho các deployment cùng quota, khác namespace cho các project/quota khác nhau |
 | `GWEN_JOB_NAMESPACE` | Mặc định `gwen-jobs`; cùng Redis và namespace chia sẻ giới hạn job, chống trùng và khóa PR/lệnh, kể cả khác API key hoặc môi trường deployment |
 | `GWEN_JOB_MAX_CONCURRENCY` | Tổng job review + testcase đồng thời trong namespace; mặc định `2`, số nguyên từ `1` đến `100`; mọi instance dùng cùng giá trị |
-| `GEMINI_TESTCASE_MODEL` | Model ưu tiên riêng cho `tc`/`test`/`testcase`; mặc định `gemini-3.5-flash-lite`, phải thuộc allowlist |
+| `GEMINI_TESTCASE_MODEL` | Model ưu tiên riêng cho `tc`/`test`/`testcase`; mặc định `gemini-3.6-flash`, phải thuộc allowlist |
+| `TESTCASE_TOTAL_SECONDS` | Tùy chọn: ngân sách tổng cho `testcase` (mặc định `210`, tối đa `600`, bị chặn `270` trên Vercel) |
+| `TESTCASE_MODEL_STATE_NAMESPACE` | Tùy chọn: tách riêng namespace cooldown Redis cho `testcase` khỏi `review` |
+| `GWEN_SANDBOX_URL` | Tùy chọn (Phase 2): HTTPS URL của Execution Plane sandbox cô lập (không giữ secret của bot) |
+| `GWEN_SANDBOX_TOKEN` | Tùy chọn (Phase 2): token xác thực riêng khi gọi sandbox |
 | `ALLOWED_USERS` | Danh sách GitHub login được gọi bot, cách nhau bằng dấu phẩy; mặc định `tranvanhuy13` |
 | `GITHUB_APP_ID` | ID của GitHub App đang sử dụng |
 | `GITHUB_WEBHOOK_SECRET` | Secret trùng cấu hình webhook GitHub App |
@@ -311,9 +319,10 @@ deploy/cloudrun-service.yaml       Manifest mẫu triển khai worker dài hạn
 .github/scripts/review.py       Gemini, fallback, tạo review và suggestions
 .github/scripts/review_context.py   Context PR và Actions artifacts
 .github/scripts/review_progress.py  Comment tiến trình và cleanup
-.github/scripts/testcase.py      Schema, sinh/validate test đề xuất và comment kết quả
-.github/scripts/testcase_context.py  Đọc source/test đúng head SHA, không thực thi
-.github/scripts/testcase_selection.py  Chuẩn hóa CI, chọn symbol/context bằng AST
+.github/scripts/testcase.py      Schema v2, AST gatekeeper, sửa kỹ thuật khóa contract và xuất kết quả
+.github/scripts/testcase_context.py  Git Trees, tải song song, base snapshot và liên kết BLOCKER review
+.github/scripts/testcase_selection.py  Chuẩn hóa CI, diff hunk có dòng xóa, ContractCorpus và xếp hạng AST
+.github/scripts/testcase_runner.py   Controller xác minh Execution Plane (H1/H2/B1), chống flaky & sanitize log
 .github/workflows/ci.yml         Ruff, mypy, unittest và upload báo cáo
 scripts/run_ci_checks.py         Chạy checks và xuất JSON/log cho Gwen
 assets/                         APNG loading và GIF nguồn
