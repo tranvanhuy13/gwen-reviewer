@@ -96,9 +96,9 @@ class VercelAppTests(unittest.TestCase):
 
     def test_review_background_job_runs(self):
         for command in (
-            "@gwen rv", "@gwen review", "@gw rv", "@gw review",
-            "@GW REVIEW", "Please @gwen review this PR.", "@gw\trv",
-            "@gwen   review", "@gw review!",
+            "/gwen rv", "/gwen review", "/gw rv", "/gw review",
+            "/GW REVIEW", "Please /gwen review this PR.", "/gw\trv",
+            "/gwen   review", "/gw review!",
         ):
             with self.subTest(command=command):
                 with patch.object(entrypoint.github_app, "_handle_review_job") as job:
@@ -120,10 +120,10 @@ class VercelAppTests(unittest.TestCase):
                 job.assert_not_called()
 
     def test_invalid_bot_commands_queue_help_instead_of_model_jobs(self):
-        for command in ("@gw", "@gwen", "@gw typo", "@gwen reviews", "@gw reviewer",
-                        "@gwen rv123", "@gw review-more", "@gw\nreview", "@gw tcs",
-                        "@gwen testcase-more", "@gw tc123", "@gwen\ntc", "@gwen tests",
-                        "@gw testing", "@gw test-more", "@gw test123", "Nhờ @GW help"):
+        for command in ("/gw", "/gwen", "/gw typo", "/gwen reviews", "/gw reviewer",
+                        "/gwen rv123", "/gw review-more", "/gw\nreview", "/gw tcs",
+                        "/gwen testcase-more", "/gw tc123", "/gwen\ntc", "/gwen tests",
+                        "/gw testing", "/gw test-more", "/gw test123", "Nhờ /GW help"):
             with self.subTest(command=command), patch.object(
                 entrypoint.github_app, "_handle_invalid_command_job"
             ) as help_job, patch.object(entrypoint.github_app, "_handle_review_job") as review_job, patch.object(
@@ -141,15 +141,15 @@ class VercelAppTests(unittest.TestCase):
         ) as post, patch.object(entrypoint.github_app, "run_pr_review") as review_job, patch.object(
             entrypoint.github_app, "run_pr_testcase"
         ) as testcase_job:
-            response = self.post_event("issue_comment", self.review_payload("@gw invalid"))
+            response = self.post_event("issue_comment", self.review_payload("/gw invalid"))
         self.assertEqual(response.json()["reason"], "invalid_command")
         post.assert_called_once()
         body = post.call_args.kwargs["json"]["body"]
         self.assertIn("Không tìm thấy lệnh hợp lệ", body)
         self.assertIn("#issuecomment-456", body)
-        self.assertIn("`@gw rv`", body)
-        self.assertIn("`@gw tc`", body)
-        self.assertIn("`@gwen`", body)
+        self.assertIn("`/gw rv`", body)
+        self.assertIn("`/gw tc`", body)
+        self.assertIn("`/gwen`", body)
         self.assertNotIn("yêu cầu review", body)
         review_job.assert_not_called()
         testcase_job.assert_not_called()
@@ -161,13 +161,13 @@ class VercelAppTests(unittest.TestCase):
             with self.subTest(override=override), patch.object(
                 entrypoint.github_app, "_handle_invalid_command_job"
             ) as job:
-                response = self.post_event("issue_comment", {**self.review_payload("@gw bad"), **override})
+                response = self.post_event("issue_comment", {**self.review_payload("/gw bad"), **override})
                 self.assertEqual(response.json()["status"], "ignored")
                 job.assert_not_called()
 
     def test_testcase_aliases_dispatch_separately(self):
-        for command in ("@gw tc", "@gw testcase", "@gwen tc", "@gwen testcase",
-                        "@gw test", "@gwen test", "@GW TEST", "@GW TC", "Nhờ @gwen\ttestcase nhé."):
+        for command in ("/gw tc", "/gw testcase", "/gwen tc", "/gwen testcase",
+                        "/gw test", "/gwen test", "/GW TEST", "/GW TC", "Nhờ /gwen\ttestcase nhé."):
             with self.subTest(command=command), patch.object(
                 entrypoint.github_app, "_handle_testcase_job"
             ) as testcase_job, patch.object(entrypoint.github_app, "_handle_review_job") as review_job:
@@ -177,8 +177,8 @@ class VercelAppTests(unittest.TestCase):
                 review_job.assert_not_called()
 
     def test_first_command_selects_only_one_mode(self):
-        for command, expected in (("@gw tc then @gw review", "tc"),
-                                  ("@gw review then @gw tc", "review")):
+        for command, expected in (("/gw tc then /gw review", "tc"),
+                                  ("/gw review then /gw tc", "review")):
             with self.subTest(command=command), patch.object(
                 entrypoint.github_app, "_handle_testcase_job"
             ) as tc, patch.object(entrypoint.github_app, "_handle_review_job") as review_job:
@@ -190,14 +190,14 @@ class VercelAppTests(unittest.TestCase):
         for override in ({"sender": {"login": "other", "type": "User"}},
                          {"sender": {"login": "tranvanhuy13", "type": "Bot"}},
                          {"action": "edited"}, {"issue": {"number": 1}}):
-            payload = {**self.review_payload("@gw tc"), **override}
+            payload = {**self.review_payload("/gw tc"), **override}
             with patch.object(entrypoint.github_app, "_handle_testcase_job") as job:
                 response = self.post_event("issue_comment", payload)
                 self.assertEqual(response.json()["status"], "ignored")
                 job.assert_not_called()
 
     def test_unauthorized_user_cannot_trigger_review(self):
-        payload = self.review_payload("@gwen review")
+        payload = self.review_payload("/gwen review")
         payload["sender"]["login"] = "someone-else"
         with patch.object(entrypoint.github_app, "_handle_review_job") as job:
             response = self.post_event("issue_comment", payload)
@@ -208,7 +208,7 @@ class VercelAppTests(unittest.TestCase):
         payload = {
             "action": "created", "issue": {"number": 1, "pull_request": {}},
             "sender": {"login": "gwen[bot]", "type": "Bot"},
-            "comment": {"body": "Try @gwen review"},
+            "comment": {"body": "Try /gwen review"},
         }
         with patch.object(entrypoint.github_app, "_handle_review_job") as job:
             response = self.post_event("issue_comment", payload)

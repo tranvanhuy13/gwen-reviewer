@@ -7,27 +7,27 @@ Gwen là bot review Pull Request trên GitHub bằng Gemini API. Bot đọc diff
 Comment lệnh review hoặc sinh testcase trên PR:
 
 ```text
-@gwen review
-@gwen rv
-@gw review
-@gw rv
-@gwen testcase
-@gwen tc
-@gw testcase
-@gw tc
-@gwen test
-@gw test
+/gwen review
+/gwen rv
+/gw review
+/gw rv
+/gwen testcase
+/gwen tc
+/gw testcase
+/gw tc
+/gwen test
+/gw test
 ```
 
-`@gwen` và `@gw` là hai alias gọi cùng một bot; `rv` và `review` bắt đầu review, `testcase`, `tc` và `test` sinh test đề xuất với cùng chức năng. Giữa alias và lệnh có ít nhất một dấu cách hoặc tab, trên cùng dòng. Không phân biệt chữ hoa/thường; có thể viết thêm lời nhắn, ví dụ `Nhờ @gwen tc PR này.` Nếu có nhiều lệnh trong một comment, chỉ lệnh hợp lệ đầu tiên được xử lý.
+`/gwen` và `/gw` là hai alias gọi cùng một bot; `rv` và `review` bắt đầu review, `testcase`, `tc` và `test` sinh test đề xuất với cùng chức năng. Giữa alias và lệnh có ít nhất một dấu cách hoặc tab, trên cùng dòng. Không phân biệt chữ hoa/thường; có thể viết thêm lời nhắn, ví dụ `Nhờ /gwen tc PR này.` Nếu có nhiều lệnh trong một comment, chỉ lệnh hợp lệ đầu tiên được xử lý.
 
 Bot chỉ xử lý comment **mới tạo** trên PR từ người dùng trong `ALLOWED_USERS`. Chỉnh sửa comment cũ không kích hoạt lại review. Comment từ tài khoản bot bị bỏ qua. Hai lệnh cũ đã được loại bỏ; biến `TRIGGER_KEYWORD` không còn được sử dụng.
 
-Khi nhận xử lý comment có tag hợp lệ `@gw` hoặc `@gwen`, Gwen thả reaction 👀 vào chính comment đó để xác nhận đã thấy yêu cầu. Reaction áp dụng cho lệnh review, testcase và cả tag thiếu/sai lệnh được bot trả hướng dẫn. 👀 chỉ xác nhận đã nhận, không có nghĩa tác vụ đã hoàn tất. Nếu không thả được reaction, bot vẫn tiếp tục xử lý yêu cầu.
+Khi nhận xử lý comment có tag hợp lệ `/gw` hoặc `/gwen`, Gwen thả reaction 👀 vào chính comment đó để xác nhận đã thấy yêu cầu. Reaction áp dụng cho lệnh review, testcase và cả tag thiếu/sai lệnh được bot trả hướng dẫn. 👀 chỉ xác nhận đã nhận, không có nghĩa tác vụ đã hoàn tất. Nếu không thả được reaction, bot vẫn tiếp tục xử lý yêu cầu.
 
 Sau khi đăng review thành công, Gwen tự thả reaction vào **phần review do bot vừa đăng**: 🎉 khi không có lỗi `BLOCKER` (`APPROVE`, kể cả chỉ có gợi ý), hoặc 😕 khi có lỗi `BLOCKER` (`REQUEST_CHANGES`). Hai reaction này không nằm trên comment tag và không áp dụng cho testcase. Nếu review lỗi, timeout hoặc chưa đăng được thì không có reaction kết quả; lỗi thả reaction không làm mất review đã đăng. 🎉 phản ánh kết luận của bot trong phạm vi review, không bảo đảm code không còn lỗi.
 
-Nếu comment có mention hợp lệ `@gw` hoặc `@gwen` nhưng không có lệnh được hỗ trợ (ví dụ `@gw tcc`, `@gwen` hoặc đặt lệnh ở dòng kế tiếp), bot trả **“Không tìm thấy lệnh hợp lệ”** kèm danh sách lệnh review/testcase. Phản hồi này không gọi Gemini. Comment không gọi bot, mention sai như `@gwen-review`, người không có quyền và comment của bot vẫn được bỏ qua. Nếu comment có một lệnh hợp lệ, bot xử lý lệnh đó theo quy tắc phía trên.
+Nếu comment có mention hợp lệ `/gw` hoặc `/gwen` nhưng không có lệnh được hỗ trợ (ví dụ `/gw tcc`, `/gwen` hoặc đặt lệnh ở dòng kế tiếp), bot trả **“Không tìm thấy lệnh hợp lệ”** kèm danh sách lệnh review/testcase. Phản hồi này không gọi Gemini. Comment không gọi bot, mention sai như `@gwen-review`, người không có quyền và comment của bot vẫn được bỏ qua. Nếu comment có một lệnh hợp lệ, bot xử lý lệnh đó theo quy tắc phía trên.
 
 Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hiển thị và tài khoản đăng review vẫn do GitHub App quản lý; cấu hình trong repo không tự đổi tên App hoặc tạo hai tài khoản GitHub.
 
@@ -35,11 +35,11 @@ Các alias là cú pháp ứng dụng nhận trong nội dung comment. Tên hi�
 
 ### Sinh testcase tái hiện lỗi hành vi
 
-Gọi `@gw tc` hoặc một alias tương ứng để Gwen phân tích diff Python, đọc source và test hiện có tại đúng head repository/SHA, rồi đề xuất tối đa 3 test dùng pytest hoặc unittest. Lệnh này đăng comment riêng, không tạo Pull Request Review, không approve/request changes và không commit hoặc sửa file trong PR.
+Gọi `/gw tc` hoặc một alias tương ứng để Gwen phân tích diff Python, đọc source và test hiện có tại đúng head repository/SHA, rồi đề xuất tối đa 3 test dùng pytest hoặc unittest. Lệnh này đăng comment riêng, không tạo Pull Request Review, không approve/request changes và không commit hoặc sửa file trong PR.
 
 Mỗi đề xuất gồm vị trí nghi lỗi, `target_symbol`, `input`, kỳ vọng (`expected`), hành vi dự kiến/thực tế, đoạn trích nguồn contract độc lập (PR description, tài liệu `.md`/`.rst`, test cũ hoặc docstring — không trích thân code ở head), nội dung test, đường dẫn lưu và lệnh chạy. Gwen áp dụng **Deep AST Gatekeeper** để kiểm tra schema, cú pháp Python, import khớp source đã đọc, gọi đúng `target_symbol`, cấm sao chép/mock hành vi đích, cấm `assert False`/test rỗng và cấm gọi `subprocess`/`socket`/`os.system`. Thiếu contract độc lập, source hoặc fixture thì nêu giới hạn; không tự đặt yêu cầu để làm code thất bại.
 
-Có thể chỉ định tệp/symbol mục tiêu ngay sau lệnh, ví dụ `@gw tc src/pagination.py` hoặc `@gw tc src/pagination.py:paginate`. Khi không chỉ định, Gwen tự động ưu tiên các symbol gắn với nhận xét `BLOCKER` gần nhất của chính Gwen trên cùng `head_sha`, tiếp theo là nhánh có dòng xóa (`-`) và độ phức tạp AST cao.
+Có thể chỉ định tệp/symbol mục tiêu ngay sau lệnh, ví dụ `/gw tc src/pagination.py` hoặc `/gw tc src/pagination.py:paginate`. Khi không chỉ định, Gwen tự động ưu tiên các symbol gắn với nhận xét `BLOCKER` gần nhất của chính Gwen trên cùng `head_sha`, tiếp theo là nhánh có dòng xóa (`-`) và độ phức tạp AST cao.
 
 **Hai chế độ bằng chứng (tự động degrade):**
 - **Chưa bật sandbox (`proposed` — mặc định):** bot không thực thi code PR trên server; comment ghi rõ **Test đề xuất — chưa chạy** để người review kiểm tra trước khi chạy.
@@ -73,7 +73,7 @@ CI checkout đúng head SHA, dùng token chỉ đọc, không giữ credential t
 
 Lệnh testcase chỉ dùng JSON summary hoàn chỉnh trong `gwen-ci-context` có SHA/repository trùng head. Kết quả được rút thành trạng thái công cụ và finding có vị trí; log thô không được gửi cho model. Chẩn đoán từ Ruff/mypy/Pyright chỉ loại đúng dòng đã báo khi check thất bại; báo cáo cũ, thiếu identity, sai cấu trúc hoặc bị cắt không được dùng để loại candidate. Với mỗi công cụ, ưu tiên summary mới nhất mà bot đọc được. Lỗi test không có mapping vị trí đáng tin cậy vẫn là context tham khảo, không tự loại cả hàm. Check pass, check fail và chưa kiểm tra là các trạng thái riêng; artifact vẫn là dữ liệu không đáng tin cậy, CI pass không xác nhận test mới đã chạy.
 
-Với repo khác cài Gwen, cần workflow tương ứng xuất artifact text/JSON của chính repo đó; workflow trong repo này không tự được cài sang repo đích. Đợi CI hoàn tất rồi gọi `@gwen tc` để dùng báo cáo mới.
+Với repo khác cài Gwen, cần workflow tương ứng xuất artifact text/JSON của chính repo đó; workflow trong repo này không tự được cài sang repo đích. Đợi CI hoàn tất rồi gọi `/gwen tc` để dùng báo cáo mới.
 
 ### Review và đề xuất sửa code
 
@@ -147,7 +147,7 @@ REVIEW_MODEL_TIMEOUTS={"gemini-4-hydrogen":300,"gemini-3.8-flash":240}
 REVIEW_TOTAL_SECONDS=1260
 ```
 
-`REVIEW_MODEL_SECONDS` là ngân sách cơ sở chung; `REVIEW_MODEL_TIMEOUTS` là JSON ghi đè ngân sách cơ sở theo tên model. Phần thời gian theo kích thước prompt được cộng sau khi chọn ngân sách cơ sở, tổng mỗi model không vượt 600 giây và luôn giảm theo deadline còn lại. Giá trị không hợp lệ, bằng 0 hoặc âm dùng mặc định; không hỗ trợ chờ vô hạn. JSON sai hoặc giá trị override không phải số nguyên dương được bỏ qua. Nếu tăng ngân sách model, cần bố trí ngân sách tổng đủ cho model chính, fallback và đăng kết quả. Trên Vercel, deadline ngắn hơn vẫn có thể khiến fallback không đủ thời gian; muốn chờ nhiều phút cho từng model cần chạy CLI/server có thời gian sống tương ứng. Hết thời gian, comment tiến trình báo review có thể chưa hoàn tất và hướng dẫn kiểm tra PR trước khi gọi lại `@gwen review`.
+`REVIEW_MODEL_SECONDS` là ngân sách cơ sở chung; `REVIEW_MODEL_TIMEOUTS` là JSON ghi đè ngân sách cơ sở theo tên model. Phần thời gian theo kích thước prompt được cộng sau khi chọn ngân sách cơ sở, tổng mỗi model không vượt 600 giây và luôn giảm theo deadline còn lại. Giá trị không hợp lệ, bằng 0 hoặc âm dùng mặc định; không hỗ trợ chờ vô hạn. JSON sai hoặc giá trị override không phải số nguyên dương được bỏ qua. Nếu tăng ngân sách model, cần bố trí ngân sách tổng đủ cho model chính, fallback và đăng kết quả. Trên Vercel, deadline ngắn hơn vẫn có thể khiến fallback không đủ thời gian; muốn chờ nhiều phút cho từng model cần chạy CLI/server có thời gian sống tương ứng. Hết thời gian, comment tiến trình báo review có thể chưa hoàn tất và hướng dẫn kiểm tra PR trước khi gọi lại `/gwen review`.
 
 
 #### Khi Gemini trả phản hồi không dùng được
@@ -228,7 +228,7 @@ flowchart TD
 
 | Lớp | Thành phần / Module | Vai trò chính |
 | --- | --- | --- |
-| **Ingress & Auth** | [app.py](app.py), [github-app/app.py](github-app/app.py) | Entrypoint FastAPI cung cấp `GET /health`, `POST /webhook`, `POST /internal/worker` và `POST /internal/dlq`. Xác thực chữ ký `X-Hub-Signature-256` (GitHub) hoặc `Upstash-Signature` (QStash), kiểm tra `ALLOWED_USERS`, parse lệnh `@gwen`/`@gw` và cấp phát/cache GitHub App Installation Token (RS256 JWT). |
+| **Ingress & Auth** | [app.py](app.py), [github-app/app.py](github-app/app.py) | Entrypoint FastAPI cung cấp `GET /health`, `POST /webhook`, `POST /internal/worker` và `POST /internal/dlq`. Xác thực chữ ký `X-Hub-Signature-256` (GitHub) hoặc `Upstash-Signature` (QStash), kiểm tra `ALLOWED_USERS`, parse lệnh `/gwen`/`/gw` và cấp phát/cache GitHub App Installation Token (RS256 JWT). |
 | **Điều phối & Hàng đợi** | [.github/scripts/job_admission.py](.github/scripts/job_admission.py), [.github/scripts/job_queue.py](.github/scripts/job_queue.py) | `JobAdmission` dùng Redis REST Lua/EVAL để chống trùng webhook theo comment ID/request key, khóa nguyên tử theo `(repo, PR, task)` và giới hạn concurrency toàn cục. `QStashQueue` đẩy job sang hàng đợi bền vững kèm `Upstash-Delay` (debounce), retry tự động và giải phóng lease tại `/internal/dlq` khi cạn lượt thử. |
 | **Trạng thái Model & Auto-CI** | [.github/scripts/review_model_state.py](.github/scripts/review_model_state.py), [.github/scripts/auto_review.py](.github/scripts/auto_review.py) | Lưu trạng thái cooldown/phục hồi model dùng chung giữa các instance trên Redis. `auto_review.py` quản lý `latest_sha` để hủy sớm job cũ, đọc chính sách `.gwen.json` ghim tại `base_sha`, kiểm tra CI checks, lọc Zero-LLM Short-Circuit, tính Delta Diff và chọn model theo mức rủi ro. |
 | **Review Pipeline** | [.github/scripts/review.py](.github/scripts/review.py), [.github/scripts/review_context.py](.github/scripts/review_context.py), [.github/scripts/review_progress.py](.github/scripts/review_progress.py) | Đọc PR metadata, diff và Actions artifacts dạng text trong bộ nhớ; gọi Gemini theo chuỗi fallback với ngân sách thời gian phân tầng và chế độ nhanh; kiểm định schema/trạng thái hoàn tất; cập nhật/dọn comment tiến trình và đăng Pull Request Review (`APPROVE` hoặc `REQUEST_CHANGES`) cùng inline suggestions và reaction kết quả. |
@@ -262,7 +262,7 @@ Cài App vào các repository cần review. Đăng ký sự kiện **Issue comme
 
 Nếu bật chế độ tự động review sau khi CI pass (`auto_review.enabled: true` trong `.gwen.json` trên **nhánh gốc / base**), đăng ký thêm sự kiện **Check suite** và **Pull request** trong GitHub App, kèm cấu hình Redis + QStash. Mọi cấu hình `auto_review` chỉ được đọc từ `base_sha` (không bao giờ đọc từ `head_sha` của PR), mặc định không tự gửi `APPROVE` (`allow_approve: false`), hỗ trợ debounce bằng `Upstash-Delay`, hủy sớm khi có commit mới (`latest_sha`), Zero-LLM Short-Circuit cho thay đổi docs/lock/comment, Risk-Based Model Routing và Delta Review có fallback tự động về Full Review khi rebase/force-push.
 
-Installation cần chấp nhận quyền mới nếu vừa bổ sung Actions. Trong phần General của GitHub App, đổi tên hiển thị thành **Gwen** nếu tên khả dụng. GitHub quyết định slug/login thực tế; alias `@gwen` và `@gw` vẫn được nhận từ nội dung comment.
+Installation cần chấp nhận quyền mới nếu vừa bổ sung Actions. Trong phần General của GitHub App, đổi tên hiển thị thành **Gwen** nếu tên khả dụng. GitHub quyết định slug/login thực tế; alias `/gwen` và `/gw` vẫn được nhận từ nội dung comment.
 
 ### 2. Deploy lên Vercel
 
@@ -315,7 +315,7 @@ Nhập secrets trực tiếp trên Vercel; không commit khóa hoặc `.env`. Re
 
 ### 3. Thử review
 
-Mở PR trong repo đã cài App, dùng tài khoản được phép và comment `@gwen review` hoặc một lệnh khác trong bảng trên. Gwen sẽ đăng tiến trình, rồi review và suggestions khi xử lý thành công.
+Mở PR trong repo đã cài App, dùng tài khoản được phép và comment `/gwen review` hoặc một lệnh khác trong bảng trên. Gwen sẽ đăng tiến trình, rồi review và suggestions khi xử lý thành công.
 
 Repo này chỉ chạy review qua GitHub App, không còn workflow review GitHub Actions. Nếu repo đích vẫn có workflow review cũ, tắt/xóa workflow đó để tránh hai bot cùng đăng kết quả.
 

@@ -180,15 +180,15 @@ Comment trực tiếp trên Pull Request (tạo **comment mới**, không sửa 
 
 | Mục đích | Lệnh hợp lệ | Ví dụ |
 | --- | --- | --- |
-| Review PR & đề xuất sửa code | `@gwen review`, `@gwen rv`, `@gw review`, `@gw rv` | `Nhờ @gw rv giúp PR này` |
-| Sinh testcase tái hiện lỗi | `@gwen testcase`, `@gwen tc`, `@gwen test`, `@gw testcase`, `@gw tc`, `@gw test` | `@gwen tc` |
-| Sinh testcase cho file/symbol cụ thể | `@gw tc <path.py>` hoặc `@gw tc <path.py>:<symbol>` | `@gw tc src/pagination.py:paginate` |
+| Review PR & đề xuất sửa code | `/gwen review`, `/gwen rv`, `/gw review`, `/gw rv` | `Nhờ /gw rv giúp PR này` |
+| Sinh testcase tái hiện lỗi | `/gwen testcase`, `/gwen tc`, `/gwen test`, `/gw testcase`, `/gw tc`, `/gw test` | `/gwen tc` |
+| Sinh testcase cho file/symbol cụ thể | `/gw tc <path.py>` hoặc `/gw tc <path.py>:<symbol>` | `/gw tc src/pagination.py:paginate` |
 
 Quy tắc nhận lệnh:
-- `@gwen` và `@gw` là hai alias tương đương, không phân biệt chữ hoa/thường.
+- `/gwen` và `/gw` là hai alias tương đương, không phân biệt chữ hoa/thường.
 - Giữa alias và lệnh phải có ít nhất một dấu cách hoặc tab trên **cùng một dòng**.
 - Nếu comment có nhiều lệnh hợp lệ, chỉ lệnh hợp lệ **đầu tiên** được xử lý.
-- Nếu tag `@gwen`/`@gw` nhưng thiếu hoặc sai tên lệnh (ví dụ `@gw tcc`), bot trả lời hướng dẫn cú pháp mà không gọi Gemini.
+- Nếu tag `/gwen`/`/gw` nhưng thiếu hoặc sai tên lệnh (ví dụ `/gw tcc`), bot trả lời hướng dẫn cú pháp mà không gọi Gemini.
 - Biến `TRIGGER_KEYWORD` cũ đã bị loại bỏ và không còn tác dụng.
 
 ### 3.2. Theo dõi tiến trình và đọc kết quả
@@ -237,8 +237,8 @@ Bạn có thể tạo file `.gwen.json` ở thư mục gốc của repository đ
 
 | Triệu chứng | Nguyên nhân thường gặp | Cách xử lý |
 | --- | --- | --- |
-| Comment `@gw rv` nhưng bot không phản ứng và không thả 👀 | Username chưa nằm trong `ALLOWED_USERS`, ghi nhầm `@username`/Display Name, hoặc chưa Redeploy sau khi đổi env | Kiểm tra log webhook tìm `unauthorized_sender=...`, cập nhật `ALLOWED_USERS` đúng GitHub login và redeploy |
-| Sửa comment cũ để thêm `@gwen review` nhưng bot không chạy | Bot chỉ xử lý sự kiện `issue_comment` với `action=created` | Tạo một comment mới trên PR |
+| Comment `/gw rv` nhưng bot không phản ứng và không thả 👀 | Username chưa nằm trong `ALLOWED_USERS`, ghi nhầm `@username`/Display Name, hoặc chưa Redeploy sau khi đổi env | Kiểm tra log webhook tìm `unauthorized_sender=...`, cập nhật `ALLOWED_USERS` đúng GitHub login và redeploy |
+| Sửa comment cũ để thêm `/gwen review` nhưng bot không chạy | Bot chỉ xử lý sự kiện `issue_comment` với `action=created` | Tạo một comment mới trên PR |
 | Webhook trả HTTP `401` | `GITHUB_WEBHOOK_SECRET` trên server không khớp với cấu hình GitHub App | Đồng bộ lại secret ở cả hai nơi và redeploy |
 | Webhook trả HTTP `503` kèm `Retry-After: 15` | Cấu hình thiếu một trong hai biến Redis (`URL`/`TOKEN`) hoặc Redis/QStash đang lỗi | Kiểm tra cấu hình Upstash Redis/QStash hoặc bỏ cả hai biến Redis nếu muốn chạy chế độ `unmanaged` |
 | Review không đọc được báo cáo CI | GitHub App chưa có quyền `Actions: Read-only` hoặc CI chưa upload xong artifact trước khi gọi bot | Bổ sung quyền `Actions: Read-only` (chấp nhận lại quyền trên installation) và đợi CI hoàn tất trước khi gọi bot |

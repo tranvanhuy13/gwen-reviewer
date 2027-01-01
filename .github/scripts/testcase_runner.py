@@ -1,4 +1,4 @@
-"""Controller-owned execution evidence and Zero-Trust sandbox verification for @gw tc.
+"""Controller-owned execution evidence and Zero-Trust sandbox verification for /gw tc.
 
 Execution never happens inside the webhook/coordinator process holding secrets.
 When an external isolated sandbox endpoint (GWEN_SANDBOX_URL) and a declarative

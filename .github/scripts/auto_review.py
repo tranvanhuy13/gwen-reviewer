@@ -318,7 +318,7 @@ def has_meaningful_code_changes(files: list[dict[str, Any]]) -> bool:
 
 
 def select_auto_review_model(files: list[dict[str, Any]], default_model: str) -> str:
-    """Risk-Based Model Routing for auto-review only (manual @gw rv always uses GEMINI_MODEL)."""
+    """Risk-Based Model Routing for auto-review only (manual /gw rv always uses GEMINI_MODEL)."""
     code_files = 0
     changed_lines = 0
     high_risk = False

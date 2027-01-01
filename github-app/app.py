@@ -51,19 +51,19 @@ logger = logging.getLogger("gemini-pr-reviewer-app")
 app = FastAPI(title="Gwen", version="1.1.0")
 
 REVIEW_COMMAND = re.compile(
-    r"(?<![\w@-])@(?:gwen|gw)[ \t]+(?:review|rv)(?![\w-])", re.IGNORECASE,
+    r"(?<![\w/.:-])/(?:gwen|gw)[ \t]+(?:review|rv)(?![\w-])", re.IGNORECASE,
 )
 TESTCASE_COMMAND = re.compile(
-    r"(?<![\w@-])@(?:gwen|gw)[ \t]+(?:testcase|test|tc)(?![\w-])", re.IGNORECASE,
+    r"(?<![\w/.:-])/(?:gwen|gw)[ \t]+(?:testcase|test|tc)(?![\w-])", re.IGNORECASE,
 )
 TESTCASE_TARGET_TOKEN = re.compile(
     r"^[ \t]+`?([A-Za-z0-9_./-]+\.py(?::[A-Za-z_][A-Za-z0-9_.]*)?)`?(?=$|[\s,.;:!?)])"
 )
-BOT_MENTION = re.compile(r"(?<![\w@-])@(?:gwen|gw)(?![\w-])", re.IGNORECASE)
+BOT_MENTION = re.compile(r"(?<![\w/.:-])/(?:gwen|gw)(?![\w-])", re.IGNORECASE)
 
 
 def _extract_testcase_target(comment_body: str, match: re.Match[str]) -> str | None:
-    """Extract an optional safe Python path[:symbol] target on the same line as @gw tc."""
+    """Extract an optional safe Python path[:symbol] target on the same line as /gw tc."""
     tail = comment_body[match.end():].splitlines()[0] if comment_body[match.end():] else ""
     found = TESTCASE_TARGET_TOKEN.match(tail)
     if not found:
@@ -75,9 +75,9 @@ def _extract_testcase_target(comment_body: str, match: re.Match[str]) -> str | N
     return token
 INVALID_COMMAND_HELP = (
     "Không tìm thấy lệnh hợp lệ. Hãy dùng một trong các lệnh sau trên cùng dòng:\n\n"
-    "- Review code: `@gw review` hoặc `@gw rv`.\n"
-    "- Sinh testcase: `@gw testcase`, `@gw tc` hoặc `@gw test`.\n\n"
-    "Có thể thay `@gw` bằng `@gwen`; không phân biệt chữ hoa/thường."
+    "- Review code: `/gw review` hoặc `/gw rv`.\n"
+    "- Sinh testcase: `/gw testcase`, `/gw tc` hoặc `/gw test`.\n\n"
+    "Có thể thay `/gw` bằng `/gwen`; không phân biệt chữ hoa/thường."
 )
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
 GEMINI_TESTCASE_MODEL = os.getenv("GEMINI_TESTCASE_MODEL", DEFAULT_TESTCASE_MODEL).strip()
@@ -262,7 +262,7 @@ def _handle_testcase_job(repo, pr_number, installation_id, request_comment_id=No
                 post_status_comment(
                     repo, pr_number, github_headers(token),
                     "Không thể hoàn tất testcase. Chưa xác nhận có kết quả mới; "
-                    "hãy kiểm tra PR trước khi gọi lại bằng `@gwen tc`.", request_comment_id,
+                    "hãy kiểm tra PR trước khi gọi lại bằng `/gwen tc`.", request_comment_id,
                     task="testcase",
                 )
             except Exception:

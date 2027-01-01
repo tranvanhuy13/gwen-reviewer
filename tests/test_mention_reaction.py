@@ -24,9 +24,9 @@ class MentionReactionTests(unittest.TestCase):
 
     def test_accepted_mentions_react_once_before_the_requested_job(self):
         job = entrypoint.github_app
-        for command, mode in (("@gw rv", "review"), ("@gwen review", "review"),
-                              ("@GW TC", "testcase"), ("@gwen test", "testcase"),
-                              ("@gw", "help"), ("@gwen typo", "help")):
+        for command, mode in (("/gw rv", "review"), ("/gwen review", "review"),
+                              ("/GW TC", "testcase"), ("/gwen test", "testcase"),
+                              ("/gw", "help"), ("/gwen typo", "help")):
             with self.subTest(command=command):
                 events = []
 
@@ -54,7 +54,7 @@ class MentionReactionTests(unittest.TestCase):
     def test_reaction_errors_do_not_stop_review_testcase_or_help(self):
         job = entrypoint.github_app
         for error in (requests.Timeout("timeout"), requests.HTTPError("403 forbidden")):
-            for command in ("@gw rv", "@gw tc", "@gw typo"):
+            for command in ("/gw rv", "/gw tc", "/gw typo"):
                 with self.subTest(error=type(error).__name__, command=command), patch.object(
                     job, "_get_installation_token", return_value="token",
                 ), patch.object(job.requests, "post", side_effect=error) as post, patch.object(
@@ -77,7 +77,7 @@ class MentionReactionTests(unittest.TestCase):
             with self.subTest(override=override), patch.object(job, "_get_installation_token") as token, patch.object(
                 job.requests, "post",
             ) as post:
-                response = self.post_event("issue_comment", {**self.review_payload("@gw rv"), **override})
+                response = self.post_event("issue_comment", {**self.review_payload("/gw rv"), **override})
                 self.assertEqual(response.json()["status"], "ignored")
                 token.assert_not_called()
                 post.assert_not_called()

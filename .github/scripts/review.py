@@ -614,12 +614,18 @@ def call_gemini_json(
                 ),
             )
         except errors.APIError as exc:
+            err_text = str(exc)
+            err_lower = err_text.lower()
             if (
                 exc.code == 400
                 and "thinking_config" in extra_config
-                and "thinking" in str(exc).lower()
+                and ("thinking" in err_lower or "budget" in err_lower)
             ):
-                logger.info("Model %s rejected thinking_config; retrying without it", model)
+                logger.warning(
+                    "Model %s returned HTTP 400 with thinking_config; retrying without it: %s",
+                    model,
+                    err_text[:300],
+                )
                 extra_config.pop("thinking_config", None)
                 response = client.models.generate_content(
                     model=model,
@@ -634,6 +640,8 @@ def call_gemini_json(
                     ),
                 )
             else:
+                if exc.code == 400:
+                    logger.warning("Model %s returned HTTP 400: %s", model, err_text[:300])
                 raise
         metadata = response.usage_metadata
         if metadata is not None:
@@ -781,7 +789,7 @@ def post_review(
         base_summary_parts.append(
             f"\n⚠️ **Commit cũ (stale): PR đã đổi head khỏi `{commit_sha}` trong lúc review.** "
             "Bot chỉ đăng nhận xét tham khảo (`COMMENT`), không tự động Approve/Request changes. "
-            "Hãy gọi lại `@gwen review` cho commit mới nhất."
+            "Hãy gọi lại `/gwen review` cho commit mới nhất."
         )
     elif event == "APPROVE":
         base_summary_parts.append(
@@ -793,7 +801,7 @@ def post_review(
         base_summary_parts.append(
             "\n### ℹ️ Auto-review hoàn tất — Không phát hiện lỗi BLOCKER\n\n"
             "Chế độ auto-review đăng nhận xét ở mức `COMMENT` (không tự động Approve theo chính sách repo). "
-            "Gọi `@gwen review` khi cần gửi trạng thái duyệt PR."
+            "Gọi `/gwen review` khi cần gửi trạng thái duyệt PR."
         )
     base_summary = "\n".join(base_summary_parts)
     summary_parts = list(base_summary_parts)
@@ -1084,7 +1092,7 @@ def _run_pr_review(
             detail = (f"HTTP {exc.http_status}" if exc.http_status is not None else
                       "timeout cục bộ" if exc.reason == "timeout" else exc.reason)
             message = f"`{candidate}` {descriptions[exc.reason]} ({detail}). "
-            if (exc.http_status in (404, 500, 502, 503, 504) or exc.reason in {
+            if (exc.http_status in (400, 404, 500, 502, 503, 504) or exc.reason in {
                 "timeout", "invalid_response", "incomplete_response",
             }) and index + 1 < len(candidates):
                 message += ("đang chuyển xuống "
@@ -1093,7 +1101,7 @@ def _run_pr_review(
                 continue
             message += (
                 "Chưa có review được đăng. Đã dừng ở model cuối hoặc lỗi không cho phép fallback. "
-                "Bạn có thể thử lại bằng `@gwen review`."
+                "Bạn có thể thử lại bằng `/gwen review`."
             )
             return {"status": "unavailable", "model": candidate, "reason": exc.reason,
                     "message": message, "attempts": attempts_log}

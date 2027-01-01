@@ -96,7 +96,7 @@ class DurableWorkerEndpointTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.client = TestClient(entrypoint.app)
 
-    def _post_webhook(self, command: str = "@gwen review"):
+    def _post_webhook(self, command: str = "/gwen review"):
         payload = {
             "action": "created",
             "issue": {"number": 7, "pull_request": {}},
