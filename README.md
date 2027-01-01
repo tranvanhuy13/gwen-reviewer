@@ -190,6 +190,9 @@ Cài App vào các repository cần review. Đăng ký sự kiện **Issue comme
 | Issues | Read and write | Nhận và quản lý comment tiến trình |
 | Pull requests | Read and write | Đọc PR và đăng review/inline suggestions |
 | Actions | Read-only | Đọc báo cáo CI từ artifacts |
+| Checks | Read-only | (Tùy chọn cho auto-review) Xác minh toàn bộ CI checks đã pass trên `head_sha` |
+
+Nếu bật chế độ tự động review sau khi CI pass (`auto_review.enabled: true` trong `.gwen.json` trên **nhánh gốc / base**), đăng ký thêm sự kiện **Check suite** và **Pull request** trong GitHub App, kèm cấu hình Redis + QStash. Mọi cấu hình `auto_review` chỉ được đọc từ `base_sha` (không bao giờ đọc từ `head_sha` của PR), mặc định không tự gửi `APPROVE` (`allow_approve: false`), hỗ trợ debounce bằng `Upstash-Delay`, hủy sớm khi có commit mới (`latest_sha`), Zero-LLM Short-Circuit cho thay đổi docs/lock/comment, Risk-Based Model Routing và Delta Review có fallback tự động về Full Review khi rebase/force-push.
 
 Installation cần chấp nhận quyền mới nếu vừa bổ sung Actions. Trong phần General của GitHub App, đổi tên hiển thị thành **Gwen** nếu tên khả dụng. GitHub quyết định slug/login thực tế; alias `@gwen` và `@gw` vẫn được nhận từ nội dung comment.
 
@@ -313,6 +316,7 @@ Cấu trúc chính:
 app.py                          Entrypoint Vercel
 vercel.json                     Cấu hình đóng gói và thời gian function
 github-app/app.py               Webhook, nhận lệnh Gwen, xác thực và gọi review
+.github/scripts/auto_review.py     Auto-CI review policy (base-pinned), check aggregator, delta diff & short-circuit
 .github/scripts/job_admission.py   Chống trùng, khóa PR/lệnh và giới hạn job qua Redis REST
 .github/scripts/job_queue.py       Hàng đợi bền vững Upstash QStash và xác thực chữ ký worker/DLQ
 deploy/cloudrun-service.yaml       Manifest mẫu triển khai worker dài hạn trên Google Cloud Run

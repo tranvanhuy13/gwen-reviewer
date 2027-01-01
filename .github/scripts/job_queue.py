@@ -38,7 +38,13 @@ class QStashQueue:
             return DEFAULT_QSTASH_RETRIES
         return max(0, min(value, 5))
 
-    def enqueue(self, payload: dict[str, Any], *, deduplication_id: str | None = None) -> str:
+    def enqueue(
+        self,
+        payload: dict[str, Any],
+        *,
+        deduplication_id: str | None = None,
+        delay_seconds: int | None = None,
+    ) -> str:
         if not self.enabled or not self.url.startswith("https://") or not self.worker_url.startswith("https://"):
             raise QueueUnavailable("Incomplete or insecure QStash configuration")
         headers: dict[str, str] = {
@@ -48,6 +54,8 @@ class QStashQueue:
         }
         if deduplication_id:
             headers["Upstash-Deduplication-Id"] = deduplication_id
+        if isinstance(delay_seconds, int) and not isinstance(delay_seconds, bool) and delay_seconds > 0:
+            headers["Upstash-Delay"] = f"{min(delay_seconds, 600)}s"
         if self.failure_callback_url:
             if not self.failure_callback_url.startswith("https://"):
                 raise QueueUnavailable("Insecure QStash failure callback URL")
