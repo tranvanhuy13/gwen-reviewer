@@ -197,7 +197,7 @@ class WebhookAdmissionTests(SharedAdmissionFixture, unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def payload(self, command='@gw review', comment=456, number=1):
+    def payload(self, command='/gw review', comment=456, number=1):
         payload = self.review_payload(command)
         payload['comment']['id'] = comment
         payload['issue']['number'] = number
@@ -243,13 +243,13 @@ class WebhookAdmissionTests(SharedAdmissionFixture, unittest.TestCase):
             with patch.object(app.github_app, '_handle_testcase_job') as job, patch.object(
                 app.github_app, '_handle_admission_notice',
             ):
-                response = self.post_event('issue_comment', self.payload('@gw tc'))
+                response = self.post_event('issue_comment', self.payload('/gw tc'))
         self.assertEqual(response.json()['status'], 'busy')
         job.assert_not_called()
 
     def test_testcase_runs_and_releases_its_slot(self):
         with patch.object(app.github_app, '_handle_testcase_job') as job:
-            response = self.post_event('issue_comment', self.payload('@gw tc'))
+            response = self.post_event('issue_comment', self.payload('/gw tc'))
         self.assertEqual(response.json()['status'], 'queued')
         job.assert_called_once()
         self.assertEqual(self.redis.zcard(self.admission().slots_key), 0)

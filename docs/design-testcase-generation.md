@@ -10,7 +10,7 @@ Không cam kết mọi finding đều sinh được test. Test vượt qua cũng
 
 ## Trải nghiệm trên PR
 
-Lệnh riêng `@gwen testcase`, có alias `@gw testcase`; `tc` và `test` tương đương `testcase` với cả hai mention. Giữ nguyên hành vi `review` và `rv`. Lệnh mới phân tích đúng head SHA, chọn lỗi hành vi có thể tái hiện, rồi đăng một comment kết quả; không tự approve/request changes, commit test hoặc sửa code.
+Lệnh riêng `/gwen testcase`, có alias `/gw testcase`; `tc` và `test` tương đương `testcase` với cả hai mention. Giữ nguyên hành vi `review` và `rv`. Lệnh mới phân tích đúng head SHA, chọn lỗi hành vi có thể tái hiện, rồi đăng một comment kết quả; không tự approve/request changes, commit test hoặc sửa code.
 
 Mỗi finding hiển thị:
 

@@ -1,4 +1,4 @@
-"""Generate and optionally sandbox-verify regression-test proposals for @gw tc."""
+"""Generate and optionally sandbox-verify regression-test proposals for /gw tc."""
 
 import ast
 import html
@@ -460,7 +460,7 @@ def format_result(
         f"Context CI: {len(artifacts['reports'])} artifact report(s) của head đã xét.",
     ]
     if stale:
-        body.append("⚠️ **Commit cũ (stale): PR đã đổi head.** Gọi lại `@gwen tc` cho commit mới.")
+        body.append("⚠️ **Commit cũ (stale): PR đã đổi head.** Gọi lại `/gwen tc` cho commit mới.")
     if not result.tests:
         body.append({
             "no_candidates": "Không có thay đổi Python phù hợp sau tiền xử lý; chưa gọi model.",

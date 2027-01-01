@@ -166,7 +166,7 @@ class ReviewProgress:
         elif status == "budget_exhausted":
             message = ("⏱️ **Đã dừng vì thời gian còn lại không đủ cho lượt phân tích tiếp theo.** "
                        "Bot giữ thời gian để công bố trạng thái và không tiếp tục chuyển model. "
-                       "Review có thể chưa hoàn tất. Kiểm tra kết quả trên PR trước khi gọi lại bằng `@gwen review`.")
+                       "Review có thể chưa hoàn tất. Kiểm tra kết quả trên PR trước khi gọi lại bằng `/gwen review`.")
             attempts = result.get("attempts")
             if isinstance(attempts, list) and attempts:
                 message += "\n\n**Các lượt đã thử:** " + " → ".join(str(item) for item in attempts)

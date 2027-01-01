@@ -462,7 +462,7 @@ class WebhookTargetHintTests(unittest.TestCase):
 
     def test_optional_target_hint_is_extracted_only_for_safe_python_targets(self):
         with patch.object(entrypoint.github_app, "_handle_testcase_job") as job:
-            resp = self._post("@gw tc `src/pagination.py:paginate`")
+            resp = self._post("/gw tc `src/pagination.py:paginate`")
         self.assertEqual(resp.status_code, 202)
         job.assert_called_once_with(
             "tranvanhuy13/gemini-pr-reviewer", 1, 123, 456, target_hint="src/pagination.py:paginate",
@@ -470,7 +470,7 @@ class WebhookTargetHintTests(unittest.TestCase):
 
         # Unsafe traversal path is ignored cleanly (falls back to normal 4-arg call).
         with patch.object(entrypoint.github_app, "_handle_testcase_job") as job:
-            resp = self._post("@gw tc ../secret.py")
+            resp = self._post("/gw tc ../secret.py")
         self.assertEqual(resp.status_code, 202)
         job.assert_called_once_with("tranvanhuy13/gemini-pr-reviewer", 1, 123, 456)
 
