@@ -178,6 +178,74 @@ Khi cấu hình Redis REST, lệnh review ưu tiên model mạnh nhất từ `GE
 
 Trạng thái được lưu chung giữa các instance, tách theo API key, namespace và `VERCEL_ENV`. Đây là trạng thái quan sát gần nhất, không bảo đảm model sẽ khả dụng ở lần gọi kế tiếp. Nếu Redis chưa được cấu hình hoặc gặp lỗi, review tiếp tục fallback thông thường từ model ưu tiên; không có bộ nhớ cooldown dùng chung trong trường hợp đó. Lệnh testcase cũng dùng cùng cơ chế cooldown Redis này (dùng chung namespace mặc định hoặc tách riêng qua `TESTCASE_MODEL_STATE_NAMESPACE`). Danh sách model là allowlist của ứng dụng; khả năng truy cập, quota và chi phí phụ thuộc tài khoản Google.
 
+## Kiến trúc hệ thống
+
+Gwen được thiết kế theo mô hình **event-driven** tách biệt rõ ràng giữa **Control Plane** (tiếp nhận webhook, điều phối hàng đợi, đọc context, gọi Gemini và công bố kết quả lên GitHub) và **Execution Plane** tùy chọn (sandbox cô lập ngoài server để thực thi kiểm chứng testcase).
+
+### Sơ đồ tổng quan
+
+```mermaid
+flowchart TD
+    GH["GitHub Events (issue_comment / pull_request / check_suite)"]
+    WH["Webhook Receiver (app.py -> github-app/app.py /webhook)"]
+    REDIS["Upstash Redis REST (JobAdmission / ReviewModelState / AutoReviewState)"]
+    QSTASH["Upstash QStash (Hàng đợi bền vững, debounce, retry)"]
+    BG["FastAPI BackgroundTasks (Chế độ serverless mặc định)"]
+    WORKER["Durable Worker (/internal/worker trên Cloud Run)"]
+    DLQ["Dead-Letter Callback (/internal/dlq)"]
+
+    REVIEW["Review & Auto-CI Pipeline (review.py, review_context.py, auto_review.py, review_progress.py)"]
+    TC["Testcase Pipeline (testcase.py, testcase_selection.py, testcase_context.py)"]
+    GEMINI["Google Gemini API (Chuỗi fallback phân tầng)"]
+    SANDBOX["Execution Plane Sandbox (Tùy chọn: testcase_runner.py -> H1 / H2 / B1)"]
+    GHAPI["GitHub REST API (PR Review, Inline Suggestions, Comments, Reactions)"]
+
+    GH -->|"HMAC-SHA256"| WH
+    WH <-->|"Lua/EVAL admission & state"| REDIS
+    WH -->|"Khi cấu hình QStash"| QSTASH
+    WH -->|"Khi chưa có QStash"| BG
+    QSTASH -->|"Upstash-Signature"| WORKER
+    QSTASH -->|"Hết lượt retry"| DLQ
+    DLQ -->|"Giải phóng lease & báo lỗi"| REDIS
+    DLQ --> GHAPI
+
+    BG --> REVIEW
+    BG --> TC
+    WORKER --> REVIEW
+    WORKER --> TC
+
+    REVIEW <-->|"Cooldown & phục hồi model"| REDIS
+    TC <-->|"Cooldown & phục hồi model"| REDIS
+    REVIEW --> GEMINI
+    TC --> GEMINI
+    REVIEW --> GHAPI
+    TC -->|"Progressive Disclosure (proposed)"| GHAPI
+    TC -->|"Bundle bất biến (Phase 2)"| SANDBOX
+    SANDBOX -->|"Cập nhật nhãn bằng chứng thật"| GHAPI
+```
+
+### Các lớp và thành phần chính
+
+| Lớp | Thành phần / Module | Vai trò chính |
+| --- | --- | --- |
+| **Ingress & Auth** | [app.py](app.py), [github-app/app.py](github-app/app.py) | Entrypoint FastAPI cung cấp `GET /health`, `POST /webhook`, `POST /internal/worker` và `POST /internal/dlq`. Xác thực chữ ký `X-Hub-Signature-256` (GitHub) hoặc `Upstash-Signature` (QStash), kiểm tra `ALLOWED_USERS`, parse lệnh `@gwen`/`@gw` và cấp phát/cache GitHub App Installation Token (RS256 JWT). |
+| **Điều phối & Hàng đợi** | [.github/scripts/job_admission.py](.github/scripts/job_admission.py), [.github/scripts/job_queue.py](.github/scripts/job_queue.py) | `JobAdmission` dùng Redis REST Lua/EVAL để chống trùng webhook theo comment ID/request key, khóa nguyên tử theo `(repo, PR, task)` và giới hạn concurrency toàn cục. `QStashQueue` đẩy job sang hàng đợi bền vững kèm `Upstash-Delay` (debounce), retry tự động và giải phóng lease tại `/internal/dlq` khi cạn lượt thử. |
+| **Trạng thái Model & Auto-CI** | [.github/scripts/review_model_state.py](.github/scripts/review_model_state.py), [.github/scripts/auto_review.py](.github/scripts/auto_review.py) | Lưu trạng thái cooldown/phục hồi model dùng chung giữa các instance trên Redis. `auto_review.py` quản lý `latest_sha` để hủy sớm job cũ, đọc chính sách `.gwen.json` ghim tại `base_sha`, kiểm tra CI checks, lọc Zero-LLM Short-Circuit, tính Delta Diff và chọn model theo mức rủi ro. |
+| **Review Pipeline** | [.github/scripts/review.py](.github/scripts/review.py), [.github/scripts/review_context.py](.github/scripts/review_context.py), [.github/scripts/review_progress.py](.github/scripts/review_progress.py) | Đọc PR metadata, diff và Actions artifacts dạng text trong bộ nhớ; gọi Gemini theo chuỗi fallback với ngân sách thời gian phân tầng và chế độ nhanh; kiểm định schema/trạng thái hoàn tất; cập nhật/dọn comment tiến trình và đăng Pull Request Review (`APPROVE` hoặc `REQUEST_CHANGES`) cùng inline suggestions và reaction kết quả. |
+| **Testcase Pipeline** | [.github/scripts/testcase_selection.py](.github/scripts/testcase_selection.py), [.github/scripts/testcase_context.py](.github/scripts/testcase_context.py), [.github/scripts/testcase.py](.github/scripts/testcase.py) | Tiền xử lý bằng máy (chuẩn hóa `gwen-ci-context`, trích diff hunk có dòng xóa, dựng `ContractCorpus` từ `base_sha`, xếp hạng AST tối đa 3 candidate); tải ngữ cảnh song song qua Git Trees API (1 RTT); sinh test ở `temperature=0`, kiểm duyệt qua **Deep AST Gatekeeper**, hỗ trợ tối đa 1 lượt bổ sung context và 1 lượt sửa kỹ thuật với **Immutable Contract Lock**. |
+| **Execution Plane (Tùy chọn)** | [.github/scripts/testcase_runner.py](.github/scripts/testcase_runner.py) | Điều phối chạy kiểm chứng đề xuất testcase trên sandbox cô lập ngoài server (`GWEN_SANDBOX_URL`) theo ma trận `H1 → H2 (chống flaky) → B1 (base_sha)`, làm sạch log và cập nhật nhãn bằng chứng (`reproduced`, `regression`, `not_reproduced`, `inconclusive`, `stale`). Tự động degrade về chế độ `proposed` khi chưa cấu hình sandbox. |
+
+### Hai mô hình triển khai
+
+1. **Serverless đơn giản (Vercel mặc định):** `POST /webhook` xác thực, kiểm tra `JobAdmission` (nếu có Redis) và chạy trực tiếp handler qua FastAPI `BackgroundTasks` trong cùng function (`vercel.json`, giới hạn 300 giây, ngân sách xử lý chặn ở 270 giây). Phù hợp triển khai nhanh, ít thành phần hạ tầng.
+2. **Tách Webhook + Durable Worker (Vercel/Cloud Run + QStash + Redis):** `POST /webhook` chỉ xác thực và đẩy payload sang Upstash QStash rồi trả ngay HTTP `202` (`"status": "enqueued"`). Worker dài hạn trên Google Cloud Run ([deploy/cloudrun-service.yaml](deploy/cloudrun-service.yaml), `timeoutSeconds: 1800`) nhận job tại `/internal/worker`, có thể dùng trọn ngân sách `REVIEW_TOTAL_SECONDS=1260` và hưởng cơ chế retry/DLQ cùng auto-CI review sau khi checks pass.
+
+### Ranh giới bảo mật và cô lập
+
+- **Xác thực mọi điểm vào:** GitHub webhook bắt buộc khớp `X-Hub-Signature-256`; endpoint nội bộ `/internal/worker` và `/internal/dlq` bắt buộc khớp chữ ký `Upstash-Signature` (hỗ trợ xoay vòng khóa `CURRENT`/`NEXT`).
+- **Phân quyền & chống leo thang cấu hình:** Lệnh thủ công chỉ chấp nhận tài khoản không phải Bot trong `ALLOWED_USERS`. Chính sách `auto_review` trong `.gwen.json` luôn được đọc từ `base_sha`, không bao giờ đọc từ `head_sha` của PR, và mặc định tắt tự động `APPROVE` (`allow_approve: false`).
+- **Cô lập dữ liệu không đáng tin cậy:** Code PR, diff và Actions artifacts chỉ được đọc trong bộ nhớ với giới hạn kích thước/thời gian, không bao giờ giải nén ra đĩa hoặc thực thi trên Control Plane. Mọi thực thi test (khi bật Phase 2) đều tách sang Execution Plane sandbox không chứa secret của bot và tắt truy cập mạng.
+
 ## Cài đặt và triển khai
 
 ### 1. Cấu hình GitHub App
