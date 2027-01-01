@@ -13,6 +13,16 @@ import requests
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from auto_review import (
+    AutoReviewState,
+    are_all_checks_passed,
+    build_delta_review_context,
+    find_open_prs_for_sha,
+    get_auto_review_policy,
+    has_meaningful_code_changes,
+    pr_has_skip_label,
+    select_auto_review_model,
+)
 from job_admission import AdmissionUnavailable, JobAdmission
 from job_queue import (
     QStashQueue,
@@ -21,11 +31,19 @@ from job_queue import (
     verify_qstash_signature,
 )
 from review import (
-    CostGuardError, DEFAULT_GEMINI_MODEL, REVIEW_BUDGET_SECONDS, github_headers,
-    post_status_comment, review_total_seconds, run_pr_review,
+    CostGuardError,
+    DEFAULT_GEMINI_MODEL,
+    REVIEW_BUDGET_SECONDS,
+    build_diff_payload,
+    get_pr_files,
+    get_pr_info,
+    github_headers,
+    post_status_comment,
+    review_total_seconds,
+    run_pr_review,
 )
 from testcase import DEFAULT_TESTCASE_MODEL, run_pr_testcase, testcase_total_seconds
-from testcase_context import safe_path
+from testcase_context import get_gwen_review_blockers, safe_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("gemini-pr-reviewer-app")
@@ -262,14 +280,23 @@ def _handle_invalid_command_job(repo, pr_number, installation_id, request_commen
         logger.exception("Không thể đăng hướng dẫn lệnh cho %s#%s", repo, pr_number)
 
 
-def _handle_admission_notice(repo, pr_number, installation_id, comment_id, task, status, active_comment_id=0):
+def _handle_admission_notice(
+    repo, pr_number, installation_id, comment_id, task, status, active_comment_id=0, active_source="",
+):
     if status == 'pr_busy':
-        message = (
-            f"Đã có yêu cầu {task} đang xử lý trên PR này. "
-            f"[Theo dõi yêu cầu đang chạy](https://github.com/{repo}/pull/{pr_number}"
-            f"#issuecomment-{active_comment_id}). Yêu cầu mới không được xếp hàng; "
-            "hãy đợi kết quả trước khi gọi lại."
-        )
+        if active_comment_id > 0:
+            message = (
+                f"Đã có yêu cầu {task} đang xử lý trên PR này. "
+                f"[Theo dõi yêu cầu đang chạy](https://github.com/{repo}/pull/{pr_number}"
+                f"#issuecomment-{active_comment_id}). Yêu cầu mới không được xếp hàng; "
+                "hãy đợi kết quả trước khi gọi lại."
+            )
+        else:
+            source_label = "tự động (auto-review)" if active_source == "auto" else "khác"
+            message = (
+                f"Đã có yêu cầu {task} {source_label} đang xử lý trên PR này. "
+                "Yêu cầu mới không được xếp hàng; hãy đợi kết quả trước khi gọi lại."
+            )
     elif status == 'busy':
         message = (
             "Gwen đang bận: đã đạt giới hạn tác vụ chạy đồng thời. "
@@ -312,6 +339,236 @@ def _run_admitted_job(handler, admission, repo, pr_number, installation_id, comm
             admission.release()
 
 
+def _maybe_schedule_auto_review(
+    repo: str,
+    pr_number: int,
+    installation_id: int,
+    head_sha: str,
+    trigger_kind: Literal["opened", "sync"],
+    auto_state: AutoReviewState,
+    queue: QStashQueue,
+) -> dict[str, str]:
+    """Run 5-layer Gatekeeper before enqueuing a debounced auto-review (no concurrency slot held)."""
+    deadline = time.monotonic() + 12
+    try:
+        token = _get_installation_token(installation_id)
+        headers = github_headers(token)
+        pr_info = get_pr_info(repo, pr_number, headers, deadline=deadline)
+    except Exception:
+        logger.warning("Auto-review gatekeeper could not load PR %s#%s", repo, pr_number)
+        return {"status": "ignored", "reason": "pr_unavailable"}
+
+    if pr_info.get("state") != "open" or pr_info.get("draft"):
+        return {"status": "ignored", "reason": "draft_or_closed"}
+    live_sha = (pr_info.get("head") or {}).get("sha", "")
+    if live_sha != head_sha:
+        return {"status": "ignored", "reason": "sha_superseded"}
+    author = pr_info.get("user") or {}
+    author_login = str(author.get("login") or "").lower()
+    if author.get("type") == "Bot" or author_login not in ALLOWED_USERS:
+        return {"status": "ignored", "reason": "unauthorized_author"}
+
+    base_sha = (pr_info.get("base") or {}).get("sha", "")
+    policy = get_auto_review_policy(repo, base_sha, headers, deadline=deadline)
+    if not policy.enabled:
+        return {"status": "ignored", "reason": "auto_review_disabled"}
+    if pr_has_skip_label(pr_info, policy.skip_labels):
+        return {"status": "ignored", "reason": "skip_label"}
+
+    pr_state = auto_state.get_pr_state(repo, pr_number)
+    if pr_state["count"] >= policy.max_auto_reviews_per_pr:
+        return {"status": "ignored", "reason": "max_reviews_reached"}
+    if pr_state["count"] > 0 and not pr_state["has_open_blocker"]:
+        return {"status": "ignored", "reason": "pr_already_clean"}
+
+    if not are_all_checks_passed(
+        repo, head_sha, headers, deadline=deadline, required_checks=policy.required_checks,
+    ):
+        return {"status": "ignored", "reason": "checks_not_passed"}
+
+    claimed, claim_reason = auto_state.claim_auto_enqueue(
+        repo, pr_number, head_sha, policy.max_auto_reviews_per_pr,
+    )
+    if not claimed:
+        return {"status": "ignored", "reason": claim_reason}
+
+    delay = (
+        policy.debounce_opened_seconds
+        if trigger_kind == "opened" or pr_state["count"] == 0
+        else policy.debounce_sync_seconds
+    )
+    job_payload = {
+        "repo": repo,
+        "pr_number": int(pr_number),
+        "installation_id": int(installation_id),
+        "comment_id": None,
+        "task": "auto_review",
+        "owner": "",
+        "budget": review_total_seconds(),
+        "expected_head_sha": head_sha,
+        "reschedules": 0,
+    }
+    dedup_id = f"{repo.lower()}:auto:{pr_number}:{head_sha}"
+    try:
+        message_id = queue.enqueue(job_payload, deduplication_id=dedup_id, delay_seconds=delay)
+    except QueueUnavailable:
+        auto_state.release_auto_enqueue(repo, pr_number, head_sha)
+        logger.warning("Could not enqueue auto-review for %s#%s@%s", repo, pr_number, head_sha[:7])
+        return {"status": "ignored", "reason": "queue_unavailable"}
+    return {"status": "enqueued", "message_id": message_id, "repo": repo, "pr_number": str(pr_number)}
+
+
+def _handle_auto_review_job(
+    repo: str,
+    pr_number: int,
+    installation_id: int,
+    expected_head_sha: str,
+) -> dict[str, object]:
+    """Execute a debounced auto-review with pre-LLM stale abort, delta diff, short-circuit, and risk routing."""
+    started = time.monotonic()
+    budget = review_total_seconds()
+    deadline = started + budget
+    auto_state = AutoReviewState()
+    if not auto_state.is_latest_sha(repo, pr_number, expected_head_sha):
+        return {"status": "skipped", "reason": "superseded"}
+    gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
+    if not gemini_api_key:
+        logger.error("Thiếu GEMINI_API_KEY trên server cho auto_review %s#%s", repo, pr_number)
+        return {"status": "skipped", "reason": "missing_api_key"}
+    try:
+        token = _get_installation_token(installation_id)
+    except requests.RequestException as exc:
+        if _DURABLE_WORKER_MODE.get():
+            raise RetryableWorkerError("Lỗi tạm thời khi lấy GitHub installation token cho auto_review") from exc
+        raise
+    headers = github_headers(token)
+    try:
+        pr_info = get_pr_info(repo, pr_number, headers, deadline=deadline)
+    except requests.RequestException as exc:
+        if _DURABLE_WORKER_MODE.get():
+            raise RetryableWorkerError("Lỗi tạm thời khi đọc PR cho auto_review") from exc
+        raise
+    if pr_info.get("state") != "open" or pr_info.get("draft"):
+        return {"status": "skipped", "reason": "draft_or_closed"}
+    if (pr_info.get("head") or {}).get("sha") != expected_head_sha:
+        return {"status": "skipped", "reason": "superseded"}
+    author = pr_info.get("user") or {}
+    if author.get("type") == "Bot" or str(author.get("login") or "").lower() not in ALLOWED_USERS:
+        return {"status": "skipped", "reason": "unauthorized_author"}
+
+    base_sha = (pr_info.get("base") or {}).get("sha", "")
+    policy = get_auto_review_policy(repo, base_sha, headers, deadline=deadline)
+    if not policy.enabled or pr_has_skip_label(pr_info, policy.skip_labels):
+        return {"status": "skipped", "reason": "policy_disabled"}
+    if not are_all_checks_passed(
+        repo, expected_head_sha, headers, deadline=deadline, required_checks=policy.required_checks,
+    ):
+        return {"status": "skipped", "reason": "checks_not_passed"}
+
+    pr_files = get_pr_files(repo, pr_number, headers, deadline=deadline)
+    pr_state = auto_state.get_pr_state(repo, pr_number)
+    effective_files = pr_files
+    override_diff = None
+    extra_note = "Chế độ auto-review sau khi CI pass."
+    if policy.delta_review and pr_state["last_reviewed_sha"]:
+        _, pr_valid_hunks = build_diff_payload(pr_files)
+        open_blockers = get_gwen_review_blockers(
+            repo, pr_number, pr_state["last_reviewed_sha"], headers, deadline,
+        )
+        delta = build_delta_review_context(
+            repo, expected_head_sha, pr_state["last_reviewed_sha"],
+            pr_valid_hunks, open_blockers, headers, deadline=deadline,
+        )
+        if delta is not None:
+            delta_diff, safe_hunks, delta_files = delta
+            override_diff = (delta_diff, safe_hunks)
+            effective_files = delta_files
+            extra_note = f"Auto Delta Review từ `{pr_state['last_reviewed_sha'][:7]}`."
+
+    # Zero-LLM Short-Circuit: skip docs/lock/comment/whitespace-only commits when no open BLOCKER remains.
+    if not pr_state["has_open_blocker"] and not has_meaningful_code_changes(effective_files):
+        auto_state.record_review_outcome(
+            repo, pr_number, expected_head_sha, has_blocker=False, event="SKIPPED_TRIVIAL",
+        )
+        logger.info("Zero-LLM short-circuit skipped trivial auto-review for %s#%s@%s", repo, pr_number, expected_head_sha[:7])
+        return {"status": "skipped", "reason": "no_meaningful_code_changes"}
+
+    chosen_model = (
+        select_auto_review_model(effective_files, GEMINI_MODEL)
+        if policy.risk_based_routing
+        else GEMINI_MODEL
+    )
+    result = run_pr_review(
+        repo=repo,
+        pr_number=pr_number,
+        github_token=token,
+        gemini_api_key=gemini_api_key,
+        model=chosen_model,
+        request_comment_id=None,
+        deadline=deadline,
+        allow_approve=policy.allow_approve,
+        expected_head_sha=expected_head_sha,
+        stale_check=lambda: not auto_state.is_latest_sha(repo, pr_number, expected_head_sha),
+        override_diff=override_diff,
+        extra_context_note=extra_note,
+        auto_mode=True,
+    )
+    if result.get("status") == "reviewed" and not result.get("stale"):
+        has_blocker = bool(result.get("has_blocker"))
+        auto_state.record_review_outcome(
+            repo, pr_number, expected_head_sha,
+            has_blocker=has_blocker,
+            event=str(result.get("event") or "COMMENT"),
+        )
+        if has_blocker and policy.auto_testcase_on_blocker:
+            queue = QStashQueue()
+            if queue.enabled:
+                try:
+                    queue.enqueue(
+                        {
+                            "repo": repo,
+                            "pr_number": int(pr_number),
+                            "installation_id": int(installation_id),
+                            "comment_id": None,
+                            "task": "auto_testcase",
+                            "owner": "",
+                            "budget": testcase_total_seconds(),
+                            "expected_head_sha": expected_head_sha,
+                        },
+                        deduplication_id=f"{repo.lower()}:autotc:{pr_number}:{expected_head_sha}",
+                    )
+                except QueueUnavailable:
+                    logger.warning("Could not enqueue auto_testcase after BLOCKER for %s#%s", repo, pr_number)
+    return result
+
+
+def _handle_auto_testcase_job(
+    repo: str,
+    pr_number: int,
+    installation_id: int,
+    expected_head_sha: str,
+) -> None:
+    """Run opt-in auto_testcase after a BLOCKER review, aborting cleanly if superseded."""
+    auto_state = AutoReviewState()
+    if not auto_state.is_latest_sha(repo, pr_number, expected_head_sha):
+        return
+    try:
+        token = _get_installation_token(installation_id)
+        pr_info = get_pr_info(repo, pr_number, github_headers(token), deadline=time.monotonic() + 10)
+    except requests.RequestException as exc:
+        if _DURABLE_WORKER_MODE.get():
+            raise RetryableWorkerError("Lỗi tạm thời khi đọc PR cho auto_testcase") from exc
+        raise
+    if (pr_info.get("state") != "open" or pr_info.get("draft")
+            or (pr_info.get("head") or {}).get("sha") != expected_head_sha):
+        return
+    api_key = os.environ.get("GEMINI_API_KEY", "")
+    if not api_key:
+        logger.error("Thiếu GEMINI_API_KEY cho auto_testcase %s#%s", repo, pr_number)
+        return
+    run_pr_testcase(repo, pr_number, token, api_key, GEMINI_TESTCASE_MODEL, None)
+
+
 @app.post("/webhook", status_code=202)
 async def webhook(
     request: Request,
@@ -324,6 +581,71 @@ async def webhook(
 
     if x_github_event == "ping":
         return {"status": "pong"}
+
+    if x_github_event == "pull_request":
+        auto_state = AutoReviewState()
+        queue = QStashQueue()
+        if not (auto_state.enabled and queue.enabled):
+            return {"status": "ignored", "reason": f"event={x_github_event}"}
+        data = await request.json()
+        action = data.get("action")
+        if action not in ("opened", "reopened", "ready_for_review", "synchronize"):
+            return {"status": "ignored", "reason": f"pr_action={action}"}
+        repo = (data.get("repository") or {}).get("full_name")
+        pr_obj = data.get("pull_request") or {}
+        pr_number = pr_obj.get("number")
+        installation_id = (data.get("installation") or {}).get("id")
+        head_sha = (pr_obj.get("head") or {}).get("sha", "")
+        if not repo or not pr_number or not installation_id or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+            return {"status": "ignored", "reason": "incomplete_pr_event"}
+        await run_in_threadpool(auto_state.record_latest_sha, repo, int(pr_number), head_sha)
+        if action == "ready_for_review" and not pr_obj.get("draft"):
+            return await run_in_threadpool(
+                _maybe_schedule_auto_review, repo, int(pr_number), int(installation_id),
+                head_sha, "opened", auto_state, queue,
+            )
+        return {"status": "recorded_sha", "repo": repo, "pr_number": str(pr_number)}
+
+    if x_github_event == "check_suite":
+        auto_state = AutoReviewState()
+        queue = QStashQueue()
+        if not (auto_state.enabled and queue.enabled):
+            return {"status": "ignored", "reason": f"event={x_github_event}"}
+        data = await request.json()
+        if data.get("action") != "completed":
+            return {"status": "ignored", "reason": "check_suite_not_completed"}
+        suite = data.get("check_suite") or {}
+        if suite.get("conclusion") != "success":
+            return {"status": "ignored", "reason": f"check_suite={suite.get('conclusion')}"}
+        repo = (data.get("repository") or {}).get("full_name")
+        installation_id = (data.get("installation") or {}).get("id")
+        head_sha = suite.get("head_sha", "")
+        if (not isinstance(repo, str) or not repo or not isinstance(installation_id, int)
+                or isinstance(installation_id, bool) or not re.fullmatch(r"[0-9a-f]{40}", head_sha)):
+            return {"status": "ignored", "reason": "incomplete_check_suite"}
+        repo_name = repo
+        inst_id = installation_id
+
+        def process_suite() -> dict[str, str]:
+            try:
+                token = _get_installation_token(inst_id)
+            except requests.RequestException:
+                return {"status": "ignored", "reason": "token_unavailable"}
+            pr_numbers = find_open_prs_for_sha(repo_name, head_sha, suite, github_headers(token))
+            if not pr_numbers:
+                return {"status": "ignored", "reason": "no_open_pr"}
+            enqueued_result: dict[str, str] | None = None
+            last_result: dict[str, str] = {"status": "ignored", "reason": "no_eligible_pr"}
+            for num in pr_numbers:
+                res = _maybe_schedule_auto_review(
+                    repo_name, num, inst_id, head_sha, "sync", auto_state, queue,
+                )
+                if res.get("status") == "enqueued" and enqueued_result is None:
+                    enqueued_result = res
+                last_result = res
+            return enqueued_result or last_result
+
+        return await run_in_threadpool(process_suite)
 
     if x_github_event != "issue_comment":
         return {"status": "ignored", "reason": f"event={x_github_event}"}
@@ -384,10 +706,16 @@ async def webhook(
     if decision.status == 'duplicate':
         return {"status": "duplicate", "repo": repo, "pr_number": str(pr_number)}
     if decision.status in ('busy', 'pr_busy'):
-        background_tasks.add_task(
-            _handle_admission_notice, repo, int(pr_number), int(installation_id), comment_id,
-            task, decision.status, decision.active_comment_id,
-        )
+        if decision.active_source == 'auto':
+            background_tasks.add_task(
+                _handle_admission_notice, repo, int(pr_number), int(installation_id), comment_id,
+                task, decision.status, decision.active_comment_id, decision.active_source,
+            )
+        else:
+            background_tasks.add_task(
+                _handle_admission_notice, repo, int(pr_number), int(installation_id), comment_id,
+                task, decision.status, decision.active_comment_id,
+            )
         return {"status": decision.status, "repo": repo, "pr_number": str(pr_number)}
     if decision.status in ('accepted', 'unmanaged'):
         queue = QStashQueue()
@@ -448,6 +776,7 @@ async def webhook(
 async def internal_worker(
     request: Request,
     upstash_signature: str | None = Header(default=None, alias="Upstash-Signature"),
+    upstash_retried: str | None = Header(default=None, alias="Upstash-Retried"),
 ) -> dict[str, str]:
     """Durable worker endpoint invoked by Upstash QStash (e.g. on Cloud Run)."""
     raw_body = await request.body()
@@ -468,8 +797,75 @@ async def internal_worker(
     raw_target = payload.get("target_hint")
     target_hint = raw_target if isinstance(raw_target, str) and raw_target else None
 
-    if not repo or not pr_number or not installation_id or task not in ("review", "testcase"):
+    if not repo or not pr_number or not installation_id or task not in ("review", "testcase", "auto_review", "auto_testcase"):
         raise HTTPException(status_code=400, detail="Payload worker không hợp lệ")
+
+    if task in ("auto_review", "auto_testcase"):
+        expected_sha = str(payload.get("expected_head_sha") or "")
+        if not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
+            raise HTTPException(status_code=400, detail="Thiếu expected_head_sha hợp lệ cho tác vụ tự động")
+        reschedules = payload.get("reschedules") if type(payload.get("reschedules")) is int else 0
+        auto_state = AutoReviewState()
+        if not await run_in_threadpool(auto_state.is_latest_sha, str(repo), int(pr_number), expected_sha):
+            return {"status": "superseded", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
+
+        slot_task = "review" if task == "auto_review" else "testcase"
+        effective_budget = (
+            int(budget)
+            if isinstance(budget, int) and budget > 0
+            else (testcase_total_seconds() if slot_task == "testcase" else review_total_seconds())
+        )
+        qstash_attempt = int(upstash_retried) if upstash_retried and upstash_retried.isdigit() else 0
+        req_key = f"{'auto' if slot_task == 'review' else 'autotc'}:{int(pr_number)}:{expected_sha}:r{reschedules}:a{qstash_attempt}"
+        admission = JobAdmission(
+            str(repo), int(pr_number), slot_task, None, effective_budget,
+            request_key=req_key, trigger_source="auto",
+        )
+        try:
+            decision = await run_in_threadpool(admission.admit)
+        except AdmissionUnavailable:
+            logger.warning("Auto-job deferred admission unavailable for %s#%s; skipping cleanly", repo, pr_number)
+            return {"status": "skipped_storage", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
+
+        if decision.status == "duplicate":
+            return {"status": "duplicate", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
+        if decision.status in ("busy", "pr_busy"):
+            # Never raise 503 into DLQ when capacity is busy; optionally reschedule once cleanly.
+            if task == "auto_review" and reschedules < 1:
+                queue = QStashQueue()
+                if queue.enabled:
+                    try:
+                        await run_in_threadpool(
+                            queue.enqueue,
+                            {**payload, "reschedules": reschedules + 1},
+                            deduplication_id=f"{str(repo).lower()}:auto:{int(pr_number)}:{expected_sha}:r{reschedules + 1}",
+                            delay_seconds=30,
+                        )
+                        return {"status": "rescheduled", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
+                    except QueueUnavailable:
+                        pass
+            return {"status": f"skipped_{decision.status}", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
+
+        mode_token = _DURABLE_WORKER_MODE.set(True)
+        try:
+            if task == "auto_review":
+                await run_in_threadpool(
+                    _handle_auto_review_job, str(repo), int(pr_number), int(installation_id), expected_sha,
+                )
+            else:
+                await run_in_threadpool(
+                    _handle_auto_testcase_job, str(repo), int(pr_number), int(installation_id), expected_sha,
+                )
+        except RetryableWorkerError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Lỗi kết nối tạm thời trên worker auto-pipeline; yêu cầu sẽ được thử lại.",
+            ) from exc
+        finally:
+            _DURABLE_WORKER_MODE.reset(mode_token)
+            if decision.status == "accepted":
+                await run_in_threadpool(admission.release)
+        return {"status": "completed", "repo": str(repo), "pr_number": str(pr_number), "task": str(task)}
 
     handler = _handle_testcase_job if task == "testcase" else _handle_review_job
     mode_token = _DURABLE_WORKER_MODE.set(True)
@@ -529,12 +925,18 @@ async def internal_dlq(
     installation_id = payload.get("installation_id")
     comment_id = payload.get("comment_id")
     raw_task = payload.get("task")
-    task: Literal["review", "testcase"] = "testcase" if raw_task == "testcase" else "review"
+    is_auto_task = raw_task in ("auto_review", "auto_testcase")
+    task: Literal["review", "testcase"] = "testcase" if raw_task in ("testcase", "auto_testcase") else "review"
     owner = payload.get("owner") or ""
 
     if repo and pr_number and owner:
         admission = JobAdmission(str(repo), int(pr_number), task, comment_id, REVIEW_BUDGET_SECONDS, owner=str(owner))
         await run_in_threadpool(admission.release)
+
+    if is_auto_task:
+        # Never spam noisy DLQ failure comments onto PRs for background auto jobs.
+        logger.warning("Auto-pipeline job %s reached DLQ for %s#%s", raw_task, repo, pr_number)
+        return {"status": "recorded"}
 
     if repo and pr_number and installation_id:
         def notify_dlq() -> None:

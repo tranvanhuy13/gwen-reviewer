@@ -81,9 +81,13 @@ def get_project_settings(pr_info, headers, deadline):
         raise ProjectConfigurationError("Invalid .gwen.json testcase configuration") from exc
 
 
+ALLOWED_TOP_LEVEL_CONFIG_KEYS = {"testcase", "auto_review"}
+
+
 def validate_project_settings(config):
-    if not isinstance(config, dict) or set(config) - {"testcase"}:
-        raise ValueError("Only testcase configuration is supported")
+    if not isinstance(config, dict) or set(config) - ALLOWED_TOP_LEVEL_CONFIG_KEYS:
+        raise ValueError("Only testcase and auto_review configuration keys are supported")
+    # Security boundary: auto_review policy is NEVER read or trusted from PR head SHA here.
     settings = config.get("testcase", {})
     if not isinstance(settings, dict) or set(settings) - ALLOWED_PROJECT_KEYS:
         raise ValueError("Only working_directory, source_root, test_root and python_profile are supported")

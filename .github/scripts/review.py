@@ -6,7 +6,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
-from typing import Any, Literal, Mapping, TypeVar
+from typing import Any, Callable, Literal, Mapping, TypeVar
 
 import httpx
 import requests
@@ -736,6 +736,7 @@ def post_review(
     deadline=None,
     *,
     stale: bool = False,
+    allow_approve: bool = True,
 ) -> dict:
     inline_comments: list[dict] = []
     fallback_comments: list[str] = []
@@ -760,7 +761,14 @@ def post_review(
         else:
             fallback_comments.append(format_fallback_comment(c))
 
-    event = "COMMENT" if stale else ("REQUEST_CHANGES" if has_blocker else "APPROVE")
+    if stale:
+        event = "COMMENT"
+    elif has_blocker:
+        event = "REQUEST_CHANGES"
+    elif allow_approve:
+        event = "APPROVE"
+    else:
+        event = "COMMENT"
 
     base_summary_parts = [f"### 🤖 Gemini Code Review\n\n{review.summary}"]
     if stale:
@@ -774,6 +782,12 @@ def post_review(
             "\n### ✅ Approve — Sẵn sàng để merge\n\n"
             "Gwen không phát hiện lỗi chặn merge trong phạm vi review. "
             "Code đã sẵn sàng để merge khi các kiểm tra CI và điều kiện bảo vệ nhánh được đáp ứng."
+        )
+    elif not has_blocker and not allow_approve:
+        base_summary_parts.append(
+            "\n### ℹ️ Auto-review hoàn tất — Không phát hiện lỗi BLOCKER\n\n"
+            "Chế độ auto-review đăng nhận xét ở mức `COMMENT` (không tự động Approve theo chính sách repo). "
+            "Gọi `@gwen review` khi cần gửi trạng thái duyệt PR."
         )
     base_summary = "\n".join(base_summary_parts)
     summary_parts = list(base_summary_parts)
@@ -877,7 +891,14 @@ def run_pr_review(
     gemini_api_key: str,
     model: str = DEFAULT_GEMINI_MODEL,
     request_comment_id: int | None = None,
-    *, deadline: float | None = None,
+    *,
+    deadline: float | None = None,
+    allow_approve: bool = True,
+    expected_head_sha: str | None = None,
+    stale_check: Callable[[], bool] | None = None,
+    override_diff: tuple[str, dict[str, list[set[int]]]] | None = None,
+    extra_context_note: str = "",
+    auto_mode: bool = False,
 ) -> dict:
     """Hàm entry-point dùng chung cho cả FastAPI webhook server lẫn CLI."""
     local_deadline = time.monotonic() + review_total_seconds()
@@ -886,20 +907,51 @@ def run_pr_review(
         repo, pr_number, github_headers(github_token), model, request_comment_id, deadline=deadline,
     ) as progress:
         try:
+            extra_kwargs: dict[str, Any] = {}
+            if not allow_approve:
+                extra_kwargs["allow_approve"] = False
+            if expected_head_sha is not None:
+                extra_kwargs["expected_head_sha"] = expected_head_sha
+            if stale_check is not None:
+                extra_kwargs["stale_check"] = stale_check
+            if override_diff is not None:
+                extra_kwargs["override_diff"] = override_diff
+            if extra_context_note:
+                extra_kwargs["extra_context_note"] = extra_context_note
+            if auto_mode:
+                extra_kwargs["auto_mode"] = True
             result = _run_pr_review(
                 repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress, deadline,
+                **extra_kwargs,
             )
         except ReviewBudgetExceeded:
             result = {"status": "budget_exhausted"}
         except CostGuardError as exc:
             logger.warning("Review cost guard repo=%s pr=%s", repo, pr_number)
             result = {"status": "unavailable", "reason": "cost_guard", "message": str(exc)}
-        progress.finish(result)
+        if result.get("reason") == "superseded":
+            progress._cleanup_after_review()
+        else:
+            progress.finish(result)
         return result
 
 
 def _run_pr_review(
-    repo, pr_number, github_token, gemini_api_key, model, request_comment_id, progress, deadline,
+    repo,
+    pr_number,
+    github_token,
+    gemini_api_key,
+    model,
+    request_comment_id,
+    progress,
+    deadline,
+    *,
+    allow_approve: bool = True,
+    expected_head_sha: str | None = None,
+    stale_check: Callable[[], bool] | None = None,
+    override_diff: tuple[str, dict[str, list[set[int]]]] | None = None,
+    extra_context_note: str = "",
+    auto_mode: bool = False,
 ) -> dict:
     headers = github_headers(github_token)
     preparation_deadline = deadline - REVIEW_RESULT_RESERVE_SECONDS - REVIEW_MIN_MODEL_SECONDS
@@ -909,8 +961,17 @@ def _run_pr_review(
         pr_info = pr_info_future.result()
         files = pr_files_future.result()
     commit_sha = pr_info["head"]["sha"]
+    if expected_head_sha and commit_sha != expected_head_sha:
+        logger.info("Skipping review for %s#%s: head SHA changed (%s -> %s)", repo, pr_number, expected_head_sha[:7], commit_sha[:7])
+        return {"status": "skipped", "reason": "superseded"}
+    if stale_check is not None and stale_check():
+        logger.info("Skipping review for %s#%s: superseded before context prep", repo, pr_number)
+        return {"status": "skipped", "reason": "superseded"}
 
-    diff_text, valid_hunks_by_file = build_diff_payload(files)
+    if override_diff is not None:
+        diff_text, valid_hunks_by_file = override_diff
+    else:
+        diff_text, valid_hunks_by_file = build_diff_payload(files)
     if not diff_text.strip():
         print(f"[INFO] {repo}#{pr_number}: Không có diff text để review.")
         return {"status": "skipped", "reason": "empty_diff"}
@@ -927,6 +988,9 @@ def _run_pr_review(
     usage: dict[str, Any] = {"calls": []}
     had_timeout = False
     for index, candidate in enumerate(candidates):
+        if stale_check is not None and stale_check():
+            logger.info("Aborting review for %s#%s before calling %s: superseded by newer commit", repo, pr_number, candidate)
+            return {"status": "skipped", "reason": "superseded"}
         remaining_models = len(candidates) - index
         try:
             review_attempt_deadline(deadline)
@@ -1042,6 +1106,8 @@ def _run_pr_review(
             logger.warning("Không thể kiểm tra lại head SHA trước khi đăng review %s#%s", repo, pr_number)
         report_count = 0 if fast_mode else len(artifact_context["reports"])
         context_note = f"Context: PR description + {report_count} artifact report(s)."
+        if extra_context_note:
+            context_note += f" {extra_context_note}"
         if fast_mode:
             context_note += " ⚡ Chế độ review nhanh (context rút gọn do giới hạn thời gian)."
         elif artifact_context["notes"]:
@@ -1050,6 +1116,8 @@ def _run_pr_review(
         post_kwargs: dict[str, Any] = {"deadline": deadline}
         if stale:
             post_kwargs["stale"] = True
+        if not allow_approve:
+            post_kwargs["allow_approve"] = False
         result = post_review(repo, pr_number, commit_sha, headers, review, valid_hunks_by_file, **post_kwargs)
         logger.info(
             "Review metrics %s#%s request=%s %s",
@@ -1058,11 +1126,13 @@ def _run_pr_review(
             request_comment_id,
             json.dumps({"model": candidate, "fast_mode": fast_mode, "stale": stale, "calls": usage["calls"]}, ensure_ascii=True),
         )
+        has_blocker = any(c.severity == "BLOCKER" for c in review.comments)
         return {
             "status": "reviewed",
             "model": candidate,
             **({"fast_mode": True} if fast_mode else {}),
             **({"stale": True} if stale else {}),
+            **({"commit_sha": commit_sha, "has_blocker": has_blocker} if auto_mode else {}),
             **result,
         }
     if skipped:
