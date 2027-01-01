@@ -63,12 +63,12 @@ Nếu thử patch sửa lỗi và test pass, chỉ ghi “pass với patch đề
 
 ### Giai đoạn 1: sinh test, chưa chạy
 
-Phù hợp kiến trúc hiện tại: webhook FastAPI gọi review trong BackgroundTasks; luồng review có ngân sách 210 giây, context hiện gồm diff, mô tả PR và một số artifact. Chưa có runner hoặc hàng đợi bền vững.
+Chạy được ngay cả khi chưa bật sandbox thực thi: webhook FastAPI xử lý qua `BackgroundTasks` (mặc định) hoặc đẩy sang worker dài hạn qua Upstash QStash (`REVIEW_TOTAL_SECONDS` mặc định 1.260 giây, bị chặn 270 giây trên Vercel; `TESTCASE_TOTAL_SECONDS` mặc định 210 giây, tối đa 600 giây, bị chặn 270 giây trên Vercel). Khi chưa cấu hình Execution Plane (`GWEN_SANDBOX_URL`), bot vẫn hoàn tất đầy đủ bước sinh và kiểm tra cấu trúc với nhãn `proposed`.
 
 1. Xác thực webhook và ALLOWED_USERS như hiện tại, nhận diện lệnh mới.
 2. Đọc PR, pin head repo/SHA và base SHA, lấy diff để tìm candidate.
 3. Chuẩn hóa summary CI đúng SHA/repository, loại đúng dòng thêm mới đã được công cụ phân tích tĩnh báo lỗi. Dùng AST chọn tối đa 3 symbol còn lại, rồi lấy các đoạn source nguyên vẹn, import/helper/nơi gọi và test/fixture liên quan. Không gửi raw log, toàn bộ diff hoặc toàn bộ file cho model; thiếu summary hợp lệ không được coi là check pass.
-4. Gộp candidate trong một lượt Gemini để sinh test tối thiểu cùng nguồn contract/giả định. Model có thể yêu cầu một lần bổ sung symbol từ danh mục context đã đọc khi trả tests rỗng; không chấp nhận đường dẫn tùy ý hoặc lặp sửa test bị validation loại. Tổng 3 lượt gọi cho testcase, gồm bổ sung và fallback, tắt retry SDK ở các lượt này. Nếu context chưa đủ thì nêu lý do, không đoán.
+4. Gộp candidate trong một lượt Gemini (`temperature=0`) để sinh test tối thiểu cùng nguồn contract/giả định. Model có thể yêu cầu một lần bổ sung symbol từ danh mục context đã đọc khi trả tests rỗng, hoặc thực hiện tối đa 1 lượt sửa kỹ thuật có khóa cứng contract (`Immutable Contract Lock`); không chấp nhận đường dẫn tùy ý hay sửa đổi contract/expected. Tổng tối đa 3 lượt gọi cho testcase, gồm bổ sung, sửa kỹ thuật và fallback, tắt retry SDK ở các lượt này. Nếu context chưa đủ thì nêu lý do, không đoán.
 5. Validate schema, đường dẫn, kích thước và cú pháp test; bảo đảm test import code thật, không sao chép hàm nghi lỗi vào test. Kiểm tra cú pháp không đồng nghĩa chạy thành công.
 6. Đọc lại head trước khi công bố. Nếu đã đổi, đánh dấu stale; không gắn kết quả vào head mới.
 7. Cập nhật comment loading thành kết quả có nhãn `proposed` hoặc lý do không thể sinh test; không đăng comment lỗi thứ hai. Chỉ tạo comment thay thế nếu loading chưa tạo được hoặc đã bị xóa. Không diễn giải text từ model như kết quả runner.
@@ -113,14 +113,13 @@ TestCaseEvidence (chỉ controller/runner được ghi)
 
 ## Điểm tích hợp và kế hoạch
 
-| Kết quả | Module dự kiến | Cách kiểm tra |
+| Kết quả | Module thực tế | Cách kiểm tra |
 | --- | --- | --- |
 | Nhận lệnh riêng, giữ quyền và lệnh review cũ | `github-app/app.py`, `tests/test_vercel_app.py` | Alias, boundary lệnh, bot/unauthorized bị bỏ qua; không chạy đồng thời hai mode vì regex mơ hồ |
-| Lấy context đúng revision với giới hạn | mới: `.github/scripts/testcase_context.py` | Fork/head identity, thiếu file, traversal/symlink, truncation và deadline |
-| Sinh proposal có contract | mới: `.github/scripts/testcase_generation.py` | Mock Gemini: JSON sai, thiếu contract, framework lạ, code vượt giới hạn, fallback/timeout |
-| Comment phân biệt rõ mức bằng chứng | mới: `.github/scripts/testcase_output.py` | Đề xuất không hiện chữ đã chạy; setup fail không thành reproduced; stale giữ SHA cũ |
-| Theo dõi tiến trình theo từng request | tái sử dụng `.github/scripts/review_progress.py` | Không cleanup nhầm comment; lỗi testcase không làm hỏng review thường |
-| Runner bất đồng bộ (giai đoạn 2) | worker/queue mới, chưa chọn provider | Job retry/idempotency, quota, kill timeout, sandbox cleanup, base/head và log giả |
+| Lấy context đúng revision với giới hạn | `.github/scripts/testcase_context.py`, `.github/scripts/testcase_selection.py` | Fork/head identity, thiếu file, traversal/symlink, truncation và deadline |
+| Sinh proposal có contract, gatekeeper và xuất kết quả | `.github/scripts/testcase.py` | Mock Gemini: JSON sai, thiếu contract, framework lạ, code vượt giới hạn, sửa kỹ thuật khóa contract, fallback/timeout |
+| Theo dõi tiến trình theo từng request | `.github/scripts/review_progress.py` | Không cleanup nhầm comment; lỗi testcase không làm hỏng review thường |
+| Runner bất đồng bộ & Execution Plane (giai đoạn 2) | `.github/scripts/job_queue.py`, `.github/scripts/testcase_runner.py` | Job retry/idempotency (QStash), ma trận H1/H2/B1 chống flaky, timeout, sandbox cleanup và sanitize log |
 
 Không buộc thêm testcase vào `ReviewComment` ở MVP: field `body` hiện yêu cầu suggestion và `severity` đang quyết định trạng thái review. Module mới có schema riêng, có thể tái dùng các helper GitHub, ngân sách và Gemini sau khi tách phần dùng chung mà vẫn giữ contract review cũ.
 

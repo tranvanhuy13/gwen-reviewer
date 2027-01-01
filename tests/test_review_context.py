@@ -154,6 +154,10 @@ class PromptContextTests(unittest.TestCase):
         self.assertTrue(parsed["description_truncated"])
         self.assertTrue(parsed["diff_truncated"])
 
+    def test_system_prompt_guards_against_noop_logic_suggestions(self):
+        self.assertIn("no-op", review.SYSTEM_PROMPT)
+        self.assertIn("đầu vào cụ thể", review.SYSTEM_PROMPT)
+
 
 if __name__ == "__main__":
     unittest.main()

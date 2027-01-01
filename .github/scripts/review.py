@@ -300,6 +300,12 @@ Quy tắc bắt buộc:
 ```
 5. Đặt `severity` là `"BLOCKER"` cho bug nghiêm trọng, lỗ hổng bảo mật, lỗi logic/crash; `"SUGGESTION"` cho tối ưu, readability, style.
 6. Không nhận xét vụn vặt nếu code đã ổn; nếu không có vấn đề gì thì trả `"comments": []`.
+   Trước khi báo lỗi logic hoặc gợi ý sửa logic (`BLOCKER` hay `SUGGESTION`), bắt buộc tự kiểm chứng
+   ngược bằng một đầu vào cụ thể trên toàn bộ luồng dữ liệu trong diff:
+   - Nếu kết quả đầu ra trước và sau khi sửa hoàn toàn tương đương (no-op) hoặc điều kiện biên đó đã
+     được xử lý/bỏ qua đúng ở bước trước hay bước sau trong cùng hàm/file, KHÔNG tạo comment.
+   - Không suy đoán lỗi "có thể xảy ra" hoặc lệch chỉ số/cấu trúc khi không chỉ ra được một đầu vào
+     cụ thể gây sai kết quả thực tế.
 7. Đọc PR description để hiểu mục tiêu, yêu cầu, tiêu chí nghiệm thu và phạm vi thay đổi.
    Trước khi kết luận, rà soát theo checklist sau:
    - Đối chiếu từng yêu cầu/tiêu chí nghiệm thu được mô tả với dòng code thực hiện nó.
@@ -308,8 +314,8 @@ Quy tắc bắt buộc:
    - Khi phù hợp với contract, kiểm tra dữ liệu rỗng, giá trị 0, phép chia và độ chính xác số học.
    - Tiếp tục rà soát các yêu cầu và dòng thay đổi còn lại sau khi tìm thấy lỗi đầu tiên;
      báo riêng các lỗi độc lập, không lặp lại cùng một nguyên nhân.
-   Chỉ báo lỗi khi có bằng chứng từ diff và yêu cầu; nêu đầu vào, kết quả thực tế và kết quả
-   mong đợi ngắn gọn khi có thể. Không tự suy diễn yêu cầu chưa được mô tả, không ép đủ số lỗi.
+   Chỉ báo lỗi khi có bằng chứng từ diff và yêu cầu; nêu ngắn gọn đầu vào cụ thể, kết quả thực tế
+   và kết quả mong đợi cho mọi nhận xét về logic. Không tự suy diễn yêu cầu chưa được mô tả, không ép đủ số lỗi.
    Checklist dùng để rà soát; vẫn chỉ trả JSON theo schema trên, không thêm trường checklist.
 8. Khi có artifact của đúng commit PR, dùng báo cáo test/coverage/log làm bằng chứng bổ trợ.
    Nêu thiếu context hoặc artifact không đọc được trong summary, không giả vờ đã xem chúng.
